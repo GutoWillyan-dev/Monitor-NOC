@@ -10,13 +10,15 @@ import discovery
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Monitor NOC | 0.3")
+        self.title("Monitor NOC | 0.4")
         self.geometry("1160x760")
         self.minsize(850,560)
         self.configure(bg="#eef2f7")
         self.events=queue.Queue()
         self.busy=False
         self.buttons=[]
+        self.session_user=""
+        self.session_password=""
         style=ttk.Style(self)
         style.theme_use("clam")
         style.configure("Treeview",rowheight=28)
@@ -103,9 +105,9 @@ class App(tk.Tk):
         if not label or not label.strip(): return
         with core.db() as c:
             old=c.execute("SELECT * FROM nvrs WHERE unit=? AND label=?",(u["id"],label.strip())).fetchone()
-        private=simpledialog.askstring("Acesso VPN","URL interna (http(s)://IP:porta). Vazio se não houver.",initialvalue=old["private_url"] if old else "",parent=self)
+        private=simpledialog.askstring("Acesso VPN","IP:porta (ex.: 10.0.0.10:9090). Vazio se não houver.",initialvalue=old["private_url"] if old else "",parent=self)
         if private is None: return
-        public=simpledialog.askstring("Acesso DDNS","URL externa exata, incluindo porta. Vazio se não houver.",initialvalue=old["public_url"] if old else ("http://"+u["ddns"]+":9090" if u["ddns"] else ""),parent=self)
+        public=simpledialog.askstring("Acesso DDNS","DDNS:porta. Vazio se não houver.",initialvalue=old["public_url"] if old else (u["ddns"]+":9090" if u["ddns"] else ""),parent=self)
         if public is None: return
         try:
             if not private.strip() and not public.strip(): raise ValueError("Informe pelo menos um acesso.")
@@ -121,7 +123,7 @@ class App(tk.Tk):
         self.output.configure(state="normal")
         if clear: self.output.delete("1.0","end")
         for line in text.splitlines():
-            tag="head" if line.startswith("=====") else "bad" if any(x in line for x in ("SEM RESPOSTA","SEM CONEXAO","REJEITADA","NEGADO","ERRO")) else "warn" if any(x in line for x in ("INDICIO","PENDENTE","INSTAVEL","NAO ")) else "ok" if any(x in line for x in ("ONLINE","TCP ACESSIVEL","INVENTARIO OBTIDO")) else ""
+            tag="head" if line.startswith("=====") else "bad" if any(x in line for x in ("SEM RESPOSTA","SEM CONEXAO","REJEITADA","NEGADO","ERRO","| OFFLINE")) else "warn" if any(x in line for x in ("INDICIO","PENDENTE","INSTAVEL","NAO ")) else "ok" if any(x in line for x in ("ONLINE","TCP ACESSIVEL","INVENTARIO OBTIDO")) else ""
             self.output.insert("end",line+"\n",tag)
         self.output.insert("end","\n"); self.output.see("end"); self.output.configure(state="disabled")
 
@@ -175,16 +177,35 @@ class App(tk.Tk):
         win=tk.Toplevel(self); win.title("Consultar inventário do NVR"); win.transient(self); win.grab_set()
         ttk.Label(win,text="Escolha um endpoint autorizado:").pack(padx=15,pady=8)
         choice=ttk.Combobox(win,values=list(options),state="readonly",width=75); choice.pack(padx=15); choice.current(0)
-        ttk.Label(win,text="Usuário de consulta").pack(pady=(10,0)); user=ttk.Entry(win,width=40); user.pack()
-        ttk.Label(win,text="Senha (somente em memória)").pack(pady=(10,0)); pwd=ttk.Entry(win,width=40,show="*"); pwd.pack()
+        ttk.Label(win,text="Usuário de consulta").pack(pady=(10,0)); user=ttk.Entry(win,width=40); user.pack(); user.insert(0,self.session_user)
+        ttk.Label(win,text="Senha (somente em memória)").pack(pady=(10,0)); pwd=ttk.Entry(win,width=40,show="*"); pwd.pack(); pwd.insert(0,self.session_password)
+        allow_http=tk.BooleanVar(value=False)
+        ttk.Checkbutton(win,text="Permitir HTTP se HTTPS indisponível (rede confiável)",variable=allow_http).pack(pady=8)
         def go():
             n,url=options[choice.get()]; username=user.get(); password=pwd.get()
             if not username or not password: return
-            if urlsplit(url).scheme=="http" and not messagebox.askyesno("HTTP","HTTP não protege o conteúdo da sessão. Continuar apenas em rede confiável?",parent=win): return
+            http_ok=allow_http.get()
+            if http_ok and not messagebox.askyesno("HTTP","HTTP não protege o conteúdo da sessão. Continuar apenas em rede confiável?",parent=win): return
+            self.session_user=username
+            self.session_password=password
             win.destroy()
             def work():
                 try:
-                    status,cams=discovery.discover(url,u["model"],username,password)
+                    actual=discovery.resolve_protocol(url,http_ok)
+                    status,cams=discovery.discover(actual,u["model"],username,password)
+                    details=[]
+                    if status.startswith("INVENTARIO OBTIDO"):
+                        family=status.split(" | ",1)[1]
+                        try:
+                            states,note=discovery.query_status(actual,family,username,password)
+                            details=[note]+[f"CANAL {k} | {v}" for k,v in states.items()]
+                            if states:
+                                details.append(f"Total retornado: {len(states)} | Online: {sum(v=='ONLINE' for v in states.values())} | Offline: {sum(v=='OFFLINE' for v in states.values())} | Indeterminado: {sum(v=='INDETERMINADO' for v in states.values())}")
+                        except Exception as e:
+                            details=["STATUS INDISPONIVEL: "+type(e).__name__]
+                    else:
+                        details=["STATUS INDETERMINADO: inventário não confirmado"]
+                    status=actual+"\n"+status+"\n"+"\n".join(details)
                     if cams:
                         with core.db() as c:
                             for channel,name,ip in cams:
