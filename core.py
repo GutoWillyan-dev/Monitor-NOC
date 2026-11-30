@@ -22,15 +22,37 @@ def db():
     );
     CREATE TABLE IF NOT EXISTS nvrs (
       id INTEGER PRIMARY KEY, unit TEXT, label TEXT, private_url TEXT, public_url TEXT,
+      protocol TEXT DEFAULT 'HTTP', username TEXT DEFAULT '', credential_ref TEXT DEFAULT '',
       UNIQUE(unit,label)
     );
     CREATE TABLE IF NOT EXISTS cameras (
-      nvr INTEGER, channel TEXT, name TEXT, ip TEXT, PRIMARY KEY(nvr,channel)
+      nvr INTEGER, channel TEXT, name TEXT, ip TEXT, stream_url TEXT DEFAULT '',
+      protocol TEXT DEFAULT 'RTSP', username TEXT DEFAULT '', credential_ref TEXT DEFAULT '',
+      PRIMARY KEY(nvr,channel)
     );
     CREATE TABLE IF NOT EXISTS history (
       time TEXT, unit TEXT, result TEXT
     );
     """)
+    # Migração automática para bases criadas em versões anteriores.
+    migrations = {
+        "nvrs": {
+            "protocol": "TEXT DEFAULT 'HTTP'",
+            "username": "TEXT DEFAULT ''",
+            "credential_ref": "TEXT DEFAULT ''",
+        },
+        "cameras": {
+            "stream_url": "TEXT DEFAULT ''",
+            "protocol": "TEXT DEFAULT 'RTSP'",
+            "username": "TEXT DEFAULT ''",
+            "credential_ref": "TEXT DEFAULT ''",
+        },
+    }
+    for table, columns in migrations.items():
+        existing = {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
+        for column, definition in columns.items():
+            if column not in existing:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     return c
 
 def parse_import(path):
@@ -194,3 +216,311 @@ def ping_report(unit):
     lines += [f"Total: {len(rows)} | Online: {counts[0]} | Instaveis: {counts[1]} | Sem resposta: {counts[2]}",
               "ICMP sem resposta nao confirma equipamento desligado."]
     return lines,any(values)
+
+
+# ---------------------------------------------------------------------------
+# Importação de planilhas de inventário (NVR + câmeras)
+# ---------------------------------------------------------------------------
+import unicodedata
+from urllib.parse import urlsplit
+
+def _norm_header(value):
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", value.strip().lower())
+
+_EQUIPMENT_ALIASES = {
+    "name": {"nome", "name", "equipamento", "descricao", "dispositivo"},
+    "communication": {"url de comunicacao", "url comunicacao", "comunicacao", "ip", "endereco ip", "endereco"},
+    "stream": {"url de transmissao", "url transmissao", "transmissao", "rtsp", "url rtsp", "stream"},
+    "username": {"usuario", "user", "username", "login"},
+    "password": {"senha", "password", "pass"},
+    "protocol": {"protocolo", "protocol"},
+    "model": {"modelo", "model"},
+    "unit": {"unidade", "nome da unidade", "site"},
+    "sigla": {"sigla", "codigo", "codigo da unidade"},
+    "ddns": {"ddns", "url ddns", "endereco ddns", "acesso ddns"},
+}
+
+def _clean_cell(value):
+    if value is None:
+        return ""
+    return str(value).strip()
+
+def _canonical_row(row):
+    source = {_norm_header(k): _clean_cell(v) for k, v in row.items() if k is not None}
+    result = {}
+    for field, aliases in _EQUIPMENT_ALIASES.items():
+        result[field] = next((source[a] for a in aliases if source.get(a)), "")
+    return result
+
+def _read_equipment_rows(path):
+    suffix = Path(path).suffix.lower()
+    raw_rows = []
+    if suffix == ".xlsx":
+        try:
+            from openpyxl import load_workbook
+        except ImportError as exc:
+            raise RuntimeError("Instale as dependências com Iniciar.bat para importar arquivos Excel.") from exc
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        for sheet in workbook.worksheets:
+            values = list(sheet.iter_rows(values_only=True))
+            header_index = None
+            headers = []
+            for index, row in enumerate(values[:30]):
+                normalized = {_norm_header(v) for v in row if v is not None}
+                if normalized.intersection(_EQUIPMENT_ALIASES["name"]) and (
+                    normalized.intersection(_EQUIPMENT_ALIASES["communication"]) or
+                    normalized.intersection(_EQUIPMENT_ALIASES["stream"])
+                ):
+                    header_index = index
+                    headers = [_clean_cell(v) for v in row]
+                    break
+            if header_index is None:
+                continue
+            for row in values[header_index + 1:]:
+                if not any(v is not None and str(v).strip() for v in row):
+                    continue
+                raw_rows.append(dict(zip(headers, row)))
+        workbook.close()
+    elif suffix == ".csv":
+        with open(path, encoding="utf-8-sig", newline="") as handle:
+            raw_rows.extend(list(csv.DictReader(handle)))
+    elif suffix == ".md":
+        with open(path, encoding="utf-8-sig") as handle:
+            header = None
+            for line in handle:
+                if not line.strip().startswith("|"):
+                    continue
+                cells = [v.strip().replace(r"\|", "|") for v in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+                if header is None:
+                    header = cells
+                    continue
+                if all(re.fullmatch(r":?-{2,}:?", cell.replace(" ", "")) for cell in cells):
+                    continue
+                if len(cells) == len(header):
+                    raw_rows.append(dict(zip(header, cells)))
+    else:
+        raise ValueError("Formato não suportado. Utilize Excel (.xlsx), CSV ou Markdown (.md).")
+    return [_canonical_row(row) for row in raw_rows]
+
+def _endpoint_parts(value, default_port=9090, default_scheme="http"):
+    value = (value or "").strip()
+    if not value:
+        return "", "", 0
+    candidate = value if "://" in value else default_scheme + "://" + value
+    parsed = urlsplit(candidate)
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port or default_port
+    except ValueError as exc:
+        raise ValueError("Porta inválida no endereço: " + value) from exc
+    if not host or not (1 <= port <= 65535):
+        raise ValueError("Endereço inválido: " + value)
+    scheme = parsed.scheme.lower() if parsed.scheme else default_scheme
+    return scheme, host, port
+
+def _format_endpoint(value, protocol="HTTP", default_port=9090):
+    scheme, host, port = _endpoint_parts(value, default_port, "https" if protocol.upper() == "HTTPS" else "http")
+    if not host:
+        return ""
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    return f"{scheme}://{host}:{port}"
+
+def _is_private_host(host):
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return False
+
+def _unit_slug(value):
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_").upper()
+    return (value or "UNIDADE")[:80]
+
+def save_secret(reference, password):
+    if not reference or not password:
+        return
+    try:
+        import keyring
+        keyring.set_password("MonitorNOC", reference, password)
+    except Exception as exc:
+        raise RuntimeError(
+            "Não foi possível salvar a senha no Gerenciador de Credenciais do Windows. "
+            "Verifique a instalação do keyring e tente novamente."
+        ) from exc
+
+def get_secret(reference):
+    if not reference:
+        return None
+    try:
+        import keyring
+        return keyring.get_password("MonitorNOC", reference)
+    except Exception:
+        return None
+
+def get_nvr_credentials(nvr):
+    return (nvr["username"] or "", get_secret(nvr["credential_ref"]))
+
+def import_equipment_file(path):
+    """Importa uma planilha por unidade e persiste NVRs/câmeras no SQLite local."""
+    rows = _read_equipment_rows(path)
+    equipment_rows = [r for r in rows if r.get("name")]
+    if not equipment_rows:
+        # Compatibilidade com o importador antigo de inventário de unidades.
+        count = import_units(path)
+        return {"units": count, "nvrs": 0, "cameras": 0, "legacy": True}
+
+    groups = {}
+    for row in equipment_rows:
+        name = row["name"]
+        camera_match = re.search(r"\bCAM\s*0*(\d+)\b", name, re.I)
+        nvr_match = re.search(r"\bNVR\s*0*(\d*)\b", name, re.I)
+        if not camera_match and not nvr_match:
+            continue
+        kind = "camera" if camera_match else "nvr"
+        number = (camera_match or nvr_match).group(1)
+        suffix = r"\s*[-–]\s*(?:CAM\s*0*\d+|NVR\s*0*\d*)\s*$"
+        inferred_unit = re.sub(suffix, "", name, flags=re.I).strip(" -–")
+        unit_name = row.get("unit") or inferred_unit or Path(path).stem
+        unit_code = row.get("sigla") or _unit_slug(unit_name)
+        group = groups.setdefault(unit_code, {"name": unit_name, "rows": []})
+        group["rows"].append((kind, number, row))
+
+    if not groups:
+        raise ValueError(
+            "Não encontrei linhas identificadas como CAM01, CAM02... ou NVR. "
+            "Confira se a planilha possui as colunas Nome e URL de comunicação."
+        )
+
+    total_nvrs = 0
+    total_cameras = 0
+    with db() as conn:
+        for unit_code, group in groups.items():
+            unit_name = group["name"]
+            nvr_rows = [item for item in group["rows"] if item[0] == "nvr"]
+            camera_rows = [item for item in group["rows"] if item[0] == "camera"]
+            first_nvr = nvr_rows[0][2] if nvr_rows else {}
+            unit_model = next((item[2].get("model") for item in nvr_rows if item[2].get("model")), "")
+            if not unit_model:
+                unit_model = next((item[2].get("model") for item in group["rows"] if item[2].get("model")), "")
+            ddns_host = ""
+            for _, _, row in nvr_rows:
+                if row.get("ddns"):
+                    _, ddns_host, _ = _endpoint_parts(row["ddns"], 9090, "http")
+                    break
+                if row.get("communication"):
+                    _, host, _ = _endpoint_parts(row["communication"], 9090, "http")
+                    if not _is_private_host(host):
+                        ddns_host = host
+                        break
+            conn.execute(
+                """INSERT INTO units(id,name,ddns,lan,model) VALUES(?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+                   ddns=CASE WHEN excluded.ddns<>'' THEN excluded.ddns ELSE units.ddns END,
+                   model=CASE WHEN excluded.model<>'' THEN excluded.model ELSE units.model END""",
+                (unit_code, unit_name, ddns_host, "", unit_model)
+            )
+
+            nvr_ids = []
+            for kind, number, row in nvr_rows:
+                label = ("NVR " + (number.zfill(2) if number else "01")).strip()
+                protocol = (row.get("protocol") or "HTTP").upper()
+                if protocol not in ("HTTP", "HTTPS"):
+                    protocol = "HTTP"
+                communication = row.get("communication")
+                ddns = row.get("ddns")
+                private_url = ""
+                public_url = ""
+                if communication:
+                    endpoint = _format_endpoint(communication, protocol, 9090)
+                    _, host, _ = _endpoint_parts(communication, 9090, protocol.lower())
+                    if _is_private_host(host):
+                        private_url = endpoint
+                    else:
+                        public_url = endpoint
+                if ddns:
+                    public_url = _format_endpoint(ddns, protocol, 9090)
+                username = row.get("username") or ""
+                credential_ref = f"nvr:{unit_code}:{label}"
+                old = conn.execute(
+                    "SELECT credential_ref,username FROM nvrs WHERE unit=? AND label=?",
+                    (unit_code, label)
+                ).fetchone()
+                if old and not row.get("password"):
+                    credential_ref = old["credential_ref"] or credential_ref
+                    username = username or old["username"]
+                conn.execute(
+                    """INSERT INTO nvrs(unit,label,private_url,public_url,protocol,username,credential_ref)
+                       VALUES(?,?,?,?,?,?,?)
+                       ON CONFLICT(unit,label) DO UPDATE SET
+                       private_url=CASE WHEN excluded.private_url<>'' THEN excluded.private_url ELSE nvrs.private_url END,
+                       public_url=CASE WHEN excluded.public_url<>'' THEN excluded.public_url ELSE nvrs.public_url END,
+                       protocol=excluded.protocol,
+                       username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE nvrs.username END,
+                       credential_ref=excluded.credential_ref""",
+                    (unit_code, label, private_url, public_url, protocol, username, credential_ref)
+                )
+                nvr_id = conn.execute(
+                    "SELECT id FROM nvrs WHERE unit=? AND label=?", (unit_code, label)
+                ).fetchone()["id"]
+                nvr_ids.append(nvr_id)
+                total_nvrs += 1
+                if row.get("password"):
+                    save_secret(credential_ref, row["password"])
+
+            if not nvr_ids:
+                label = "NVR 01"
+                credential_ref = f"nvr:{unit_code}:{label}"
+                conn.execute(
+                    "INSERT OR IGNORE INTO nvrs(unit,label,private_url,public_url,protocol,username,credential_ref) VALUES(?,?, '', '', 'HTTP', '', ?)",
+                    (unit_code, label, credential_ref)
+                )
+                nvr_ids.append(conn.execute(
+                    "SELECT id FROM nvrs WHERE unit=? AND label=?", (unit_code, label)
+                ).fetchone()["id"])
+            target_nvr = nvr_ids[0]
+
+            for kind, number, row in camera_rows:
+                channel = "CAM" + number.zfill(2)
+                communication = row.get("communication")
+                stream = row.get("stream")
+                ip = ""
+                if communication:
+                    _, ip, _ = _endpoint_parts(communication, 554, "http")
+                elif stream:
+                    _, ip, _ = _endpoint_parts(stream, 554, "rtsp")
+                if stream and "://" not in stream:
+                    stream = "rtsp://" + stream
+                protocol = (row.get("protocol") or "RTSP").upper()
+                username = row.get("username") or ""
+                credential_ref = f"camera:{unit_code}:{channel}"
+                old = conn.execute(
+                    "SELECT credential_ref,username FROM cameras WHERE nvr=? AND channel=?",
+                    (target_nvr, channel)
+                ).fetchone()
+                if old and not row.get("password"):
+                    credential_ref = old["credential_ref"] or credential_ref
+                    username = username or old["username"]
+                conn.execute(
+                    """INSERT INTO cameras(nvr,channel,name,ip,stream_url,protocol,username,credential_ref)
+                       VALUES(?,?,?,?,?,?,?,?)
+                       ON CONFLICT(nvr,channel) DO UPDATE SET
+                       name=excluded.name,ip=excluded.ip,stream_url=excluded.stream_url,
+                       protocol=excluded.protocol,
+                       username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE cameras.username END,
+                       credential_ref=excluded.credential_ref""",
+                    (target_nvr, channel, row["name"], ip, stream, protocol, username, credential_ref)
+                )
+                if row.get("password"):
+                    save_secret(credential_ref, row["password"])
+                total_cameras += 1
+
+    return {
+        "units": len(groups),
+        "nvrs": total_nvrs,
+        "cameras": total_cameras,
+        "legacy": False,
+    }
