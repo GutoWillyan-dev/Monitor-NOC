@@ -10,7 +10,7 @@ import discovery
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Monitor NOC | 0.2")
+        self.title("Monitor NOC | 0.3")
         self.geometry("1160x760")
         self.minsize(850,560)
         self.configure(bg="#eef2f7")
@@ -56,7 +56,9 @@ class App(tk.Tk):
         self.status=tk.StringVar(value="Pronto")
         ttk.Label(foot,textvariable=self.status).pack(side="left")
         self.progress=ttk.Progressbar(foot,length=240,mode="determinate"); self.progress.pack(side="right")
+        added=core.seed_default_nvrs()
         self.refresh()
+        if added: self.status.set(f"{added} NVRs cadastrados automaticamente via DDNS:9090.")
         self.after(100,self.poll)
 
     def selected(self):
@@ -103,7 +105,7 @@ class App(tk.Tk):
             old=c.execute("SELECT * FROM nvrs WHERE unit=? AND label=?",(u["id"],label.strip())).fetchone()
         private=simpledialog.askstring("Acesso VPN","URL interna (http(s)://IP:porta). Vazio se não houver.",initialvalue=old["private_url"] if old else "",parent=self)
         if private is None: return
-        public=simpledialog.askstring("Acesso DDNS","URL externa exata, incluindo porta. Vazio se não houver.",initialvalue=old["public_url"] if old else ("https://"+u["ddns"] if u["ddns"] else ""),parent=self)
+        public=simpledialog.askstring("Acesso DDNS","URL externa exata, incluindo porta. Vazio se não houver.",initialvalue=old["public_url"] if old else ("http://"+u["ddns"]+":9090" if u["ddns"] else ""),parent=self)
         if public is None: return
         try:
             if not private.strip() and not public.strip(): raise ValueError("Informe pelo menos um acesso.")
