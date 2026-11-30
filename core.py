@@ -94,7 +94,7 @@ def ping(ip):
     for _ in range(3):
         cmd = ["ping","-n","1","-w","1000",ip] if win else ["ping","-c","1","-W","1",ip]
         try:
-            p = subprocess.run(cmd,capture_output=True,timeout=3)
+            p = subprocess.run(cmd,capture_output=True,timeout=3,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0) if win else 0)
             if p.returncode == 0 and (not win or b"ttl=" in p.stdout.lower()):
                 n += 1
         except (OSError,subprocess.TimeoutExpired):
@@ -154,3 +154,43 @@ def check_unit(unit):
         result="\n".join(lines)
         c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),unit["id"],result))
     return result
+
+
+def save_ping_inventory(unit, items):
+    """Explicitly confirmed equipment only, independent of NVR API."""
+    import ipaddress
+    network=ipaddress.ip_network(unit["lan"],strict=False)
+    checked=[]
+    for name,ip in items:
+        address=ipaddress.ip_address(ip)
+        if address not in network or address in (network.network_address,network.broadcast_address):
+            raise ValueError("IP fora da faixa LAN utilizavel: "+ip)
+        checked.append((unit["id"],name,str(address)))
+    if len({v[1] for v in checked})!=len(checked) or len({v[2] for v in checked})!=len(checked):
+        raise ValueError("Nome ou IP duplicado")
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS ping_inventory(unit TEXT,name TEXT,ip TEXT,PRIMARY KEY(unit,name))")
+        c.execute("DELETE FROM ping_inventory WHERE unit=?",(unit["id"],))
+        c.executemany("INSERT INTO ping_inventory VALUES(?,?,?)",checked)
+
+def get_ping_inventory(unit):
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS ping_inventory(unit TEXT,name TEXT,ip TEXT,PRIMARY KEY(unit,name))")
+        return c.execute("SELECT name,ip FROM ping_inventory WHERE unit=? ORDER BY rowid",(unit["id"],)).fetchall()
+
+def ping_report(unit):
+    from concurrent.futures import ThreadPoolExecutor
+    rows=get_ping_inventory(unit)
+    if not rows:
+        return ["PENDENTE: cadastrar IPs confirmados para teste LAN"],None
+    lines=["===== CONECTIVIDADE LAN / ICMP ====="]
+    counts=[0,0,0]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        values=list(pool.map(ping,[r["ip"] for r in rows]))
+    for row,n in zip(rows,values):
+        status="ONLINE" if n==3 else "SEM RESPOSTA" if n==0 else "INSTAVEL"
+        counts[0 if n==3 else 2 if n==0 else 1]+=1
+        lines.append(f"{row['name']} | {row['ip']} | {status} | {n}/3")
+    lines += [f"Total: {len(rows)} | Online: {counts[0]} | Instaveis: {counts[1]} | Sem resposta: {counts[2]}",
+              "ICMP sem resposta nao confirma equipamento desligado."]
+    return lines,any(values)
