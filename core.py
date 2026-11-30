@@ -61,6 +61,7 @@ def import_units(path):
             c.execute("INSERT INTO units VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,ddns=excluded.ddns,lan=excluded.lan,model=excluded.model",
                       (code,name,ddns,lan,model))
             seen.add(code)
+    seed_default_nvrs()
     return len(seen)
 
 def dns(host):
@@ -99,13 +100,25 @@ def ping(ip):
             pass
     return n
 
+def seed_default_nvrs():
+    """Use operator-confirmed DDNS port; do not guess shared endpoints."""
+    with db() as c:
+        c.execute("""INSERT OR IGNORE INTO nvrs(unit,label,private_url,public_url)
+            SELECT u.id,'NVR 01','','http://' || u.ddns || ':9090'
+            FROM units u
+            WHERE u.ddns IS NOT NULL AND u.ddns <> ''
+              AND (SELECT count(*) FROM units v WHERE lower(v.ddns)=lower(u.ddns))=1
+              AND NOT EXISTS (SELECT 1 FROM nvrs n WHERE n.unit=u.id)
+        """)
+        return c.execute("SELECT changes()").fetchone()[0]
+
 def check_unit(unit):
     lines=[f"===== {unit['id']} - {unit['name']} =====",
            f"DDNS | {dns(unit['ddns'])}",f"LAN | {unit['lan'] or 'NAO CADASTRADA'}"]
     with db() as c:
         nvrs=c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY id",(unit["id"],)).fetchall()
         if not nvrs:
-            lines.append("PENDENTE: cadastrar endereco e porta exatos do NVR")
+            lines.append("PENDENTE: DDNS ausente ou compartilhado; confirmar endereco e porta do NVR")
         for n in nvrs:
             results={}
             for label,key in [("VPN","private_url"),("DDNS","public_url")]:
