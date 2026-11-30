@@ -139,3 +139,54 @@ def resolve_protocol(value, allow_http=False):
             except requests.exceptions.RequestException:
                 continue
     raise ConnectionError("Nenhum protocolo permitido respondeu")
+
+
+def status_only(value, model, user, password, allow_http):
+    """Read channel state directly, without requiring inventory or ping."""
+    import json
+    url = resolve_protocol(value, allow_http)
+    candidates = [
+        ("Dahua/Intelbras CGI", "/cgi-bin/devVideoInput.cgi?action=getChannelState"),
+        ("Dahua/Intelbras CGI", "/cgi-bin/api/LogicDeviceManager/getCameraState"),
+        ("Hikvision ISAPI", "/ISAPI/ContentMgmt/InputProxy/channels/status"),
+    ]
+    if model.upper().startswith(("DS-","IDS-")):
+        candidates = candidates[2:] + candidates[:2]
+    notes = []
+    with requests.Session() as s:
+        s.trust_env = False
+        auth = HTTPDigestAuth(user,password)
+        for family,path in candidates:
+            with s.get(url+path,auth=auth,timeout=(4,8),allow_redirects=False,stream=True) as response:
+                code=response.status_code
+                notes.append(f"{family} | HTTP {code}")
+                if code in (401,403):
+                    return url,{},notes+["AUTENTICACAO REJEITADA OU ACESSO NEGADO"]
+                if code != 200:
+                    continue
+                raw=bytearray()
+                for chunk in response.iter_content(16384):
+                    raw.extend(chunk)
+                    if len(raw)>1000000:
+                        return url,{},notes+["RESPOSTA EXCEDE LIMITE"]
+                body=raw.decode("utf-8",errors="replace")
+                try:
+                    states=parse_channel_status(body,family)
+                except (ET.ParseError,ValueError):
+                    states={}
+                if family != "Hikvision ISAPI":
+                    try:
+                        obj=json.loads(body)
+                        rows=obj.get("states",obj.get("params",{}).get("states",[]))
+                        if isinstance(rows,list):
+                            for row in rows:
+                                if not isinstance(row,dict): continue
+                                channel=row.get("channel")
+                                if channel is None: continue
+                                state=str(row.get("connectionState","")).lower()
+                                states[str(channel)]={"connected":"ONLINE","unconnected":"OFFLINE","disconnected":"OFFLINE"}.get(state,"INDETERMINADO")
+                    except (ValueError,TypeError,AttributeError):
+                        pass
+                if states:
+                    return url,states,notes
+    return url,{},notes+["API DE STATUS INDISPONIVEL OU RESPOSTA NAO RECONHECIDA"]
