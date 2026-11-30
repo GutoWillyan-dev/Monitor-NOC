@@ -79,3 +79,63 @@ def discover(url, model, user, password):
                 if rows:
                     return "INVENTARIO OBTIDO | "+family, rows
     return "API NAO IDENTIFICADA OU SEM CANAIS COMPATIVEIS", []
+
+
+def parse_channel_status(body, family):
+    """Only explicit device-reported states; missing/unknown never means offline."""
+    states = {}
+    if family == "Hikvision ISAPI":
+        root = ET.fromstring(body)
+        for node in root.iter():
+            if node.tag.rsplit("}",1)[-1] != "InputProxyChannelStatus":
+                continue
+            fields = {e.tag.rsplit("}",1)[-1]: (e.text or "").strip() for e in node.iter()}
+            key = fields.get("id")
+            value = fields.get("online","").lower()
+            if key:
+                states[key] = {"true":"ONLINE","false":"OFFLINE"}.get(value,"INDETERMINADO")
+    else:
+        for line in body.splitlines():
+            m = re.fullmatch(r"(?:table\.)?states\[(\d+)\]\.connectionState=(.*)",line.strip(),re.I)
+            if m:
+                idx,value=m.groups()
+                states[str(int(idx)+1)] = {"connected":"ONLINE","unconnected":"OFFLINE","disconnected":"OFFLINE"}.get(value.strip().lower(),"INDETERMINADO")
+    return states
+
+def query_status(url, family, user, password):
+    path = "/ISAPI/ContentMgmt/InputProxy/channels/status" if family == "Hikvision ISAPI" else "/cgi-bin/devVideoInput.cgi?action=getChannelState"
+    with requests.Session() as s:
+        s.trust_env=False
+        with s.get(url.rstrip("/") + path,auth=HTTPDigestAuth(user,password),timeout=(4,8),allow_redirects=False,stream=True) as r:
+            if r.status_code != 200:
+                return {}, "STATUS INDISPONIVEL (HTTP "+str(r.status_code)+")"
+            raw=bytearray()
+            for chunk in r.iter_content(16384):
+                raw.extend(chunk)
+                if len(raw)>1000000:
+                    return {}, "RESPOSTA EXCEDE LIMITE"
+            try:
+                states=parse_channel_status(raw.decode("utf-8",errors="replace"),family)
+            except (ET.ParseError,ValueError):
+                states={}
+            return states, "STATUS INFORMADO PELO NVR" if states else "STATUS NAO SUPORTADO OU RESPOSTA NAO RECONHECIDA"
+
+def resolve_protocol(value, allow_http=False):
+    """Probe without credentials, then authenticate only on the selected protocol."""
+    from core import endpoint
+    host,port=endpoint(value)
+    host = "["+host+"]" if ":" in host else host
+    schemes=("https","http") if allow_http else ("https",)
+    with requests.Session() as s:
+        s.trust_env=False
+        for scheme in schemes:
+            url=f"{scheme}://{host}:{port}"
+            try:
+                with s.get(url,timeout=(3,4),allow_redirects=False,stream=True) as response:
+                    return url
+            except requests.exceptions.SSLError:
+                # Never bypass certificate validation or downgrade a TLS certificate error.
+                raise
+            except requests.exceptions.RequestException:
+                continue
+    raise ConnectionError("Nenhum protocolo permitido respondeu")
