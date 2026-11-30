@@ -123,9 +123,10 @@ def query_status(url, family, user, password):
 def resolve_protocol(value, allow_http=False):
     """Probe without credentials, then authenticate only on the selected protocol."""
     from core import endpoint
+    explicit = value.split("://",1)[0].lower() if "://" in value else ""
     host,port=endpoint(value)
     host = "["+host+"]" if ":" in host else host
-    schemes=("https","http") if allow_http else ("https",)
+    schemes=(explicit,) if explicit in ("http","https") else (("https","http") if allow_http else ("https",))
     with requests.Session() as s:
         s.trust_env=False
         for scheme in schemes:
