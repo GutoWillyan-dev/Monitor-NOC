@@ -1,37 +1,50 @@
-# Monitor NOC — v0.2
+# Monitor NOC — importação de inventário
 
-Aplicação desktop Windows para inventário e diagnóstico de NVRs autorizados via VPN ou DDNS. Python 3.10+ / Tkinter / SQLite. Integrações experimentais Dahua, Intelbras (CGI compatível) e Hikvision (ISAPI).
+Aplicativo desktop Windows em Python/Tkinter para manter o inventário local de unidades, NVRs e câmeras e executar consultas de status em NVRs autorizados por IP ou DDNS.
 
-## Iniciar com interface gráfica no Windows
+## Iniciar
+1. Instale Python 3.10 ou superior.
+2. Execute `Iniciar.bat`.
+3. Clique em **Importar planilhas** e selecione um ou vários arquivos Excel (.xlsx), CSV ou Markdown (.md).
+4. Selecione a unidade e clique em **Testar unidade**.
 
-Após clonar ou baixar o projeto, dê duplo clique em `Iniciar.bat`. O inicializador prepara o ambiente Python e abre a janela. Python 3.10+ precisa estar instalado. As verificações e relatórios são exibidos na própria aplicação. A descoberta de câmeras é individual; testes coletivos são de conectividade, sem autenticação em massa.
+O inicializador instala as dependências em um ambiente virtual local.
 
-## Executar no VS Code (PowerShell)
+## Formato da planilha de equipamentos
+O importador reconhece colunas equivalentes a:
+- Nome / Equipamento
+- URL de comunicação / IP
+- URL de transmissão / RTSP
+- Usuário
+- Senha
+- Protocolo
+- Modelo (opcional)
+- Unidade / Sigla / DDNS (opcionais)
+
+Cada linha deve identificar o equipamento no campo Nome. Exemplos reconhecidos: `UFV V20 - ... - CAM01`, `... - CAM02` e `... - NVR`. O nome anterior ao sufixo CAM/NVR é usado como nome da unidade se não houver uma coluna Unidade. O código da unidade é inferido do nome se não houver Sigla.
+
+O NVR é associado às câmeras identificadas no mesmo arquivo/unidade. A porta padrão do acesso web do NVR é 9090 quando a planilha traz apenas o host/IP; a porta RTSP padrão é 554. Se a porta real for diferente, informe-a na própria célula de endereço (host:porta). Endereços IP privados são guardados como acesso privado; nomes DDNS e endereços públicos como acesso público.
+
+## Persistência e atualização
+- Unidades, endereços, equipamentos, canais e histórico ficam no SQLite local em `data/monitor.sqlite3`.
+- Reimportar uma unidade atualiza os registros correspondentes sem duplicar câmeras/NVRs.
+- Senhas são guardadas no Gerenciador de Credenciais do Windows via keyring; não são gravadas em texto puro no SQLite ou no repositório.
+- A base local `data/`, as planilhas e relatórios são ignorados pelo Git.
+
+## Teste
+O botão Testar unidade testa a porta do endpoint cadastrado. Se o NVR responder e houver credenciais guardadas, o aplicativo tenta consultar os estados de canais pelas rotas CGI/ISAPI atualmente implementadas. O resultado distingue ONLINE, OFFLINE e INDETERMINADO; ausência de resposta reconhecida não deve ser interpretada como câmera offline.
+
+## Limitações importantes
+- A leitura dos estados depende do modelo e firmware do NVR e dos endpoints CGI/ISAPI suportados. A implementação é experimental e precisa ser validada em cada família/modelo; um NVR acessível pela web pode responder 404/501 às rotas de API, sem que isso signifique indisponibilidade.
+- Se o arquivo não contiver o NVR, o importador ainda cadastra a unidade/câmeras, mas não pode inventar o endereço do gravador.
+- O importador associa as câmeras ao primeiro NVR encontrado na unidade; planilhas com múltiplos NVRs precisam de coluna/identificação de associação explícita em uma evolução futura.
+- Senhas em planilhas devem ser tratadas como informação sensível. Restrinja o acesso aos arquivos originais e proteja a conta do Windows.
+- HTTP transmite dados sem criptografia. Utilize apenas em rede confiável e quando o equipamento não oferecer HTTPS.
+- Não houve validação de acesso nos NVRs reais nesta alteração.
+
+## Desenvolvimento
 ```powershell
-git clone https://github.com/GutoWillyan-dev/Monitor-NOC.git
-cd Monitor-NOC
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe main.py
 ```
-
-1. Importe o CSV local fornecido (sigla, unidade, ddns, lan, modelo) ou o Markdown original.
-2. Selecione uma unidade, informe os endpoints exatos dos NVRs (IP privado e/ou DDNS, protocolo e porta). Uma faixa CIDR não identifica o IP de um NVR. Cadastre separadamente cada NVR; DDNS compartilhado exige portas/identidade distintas.
-3. Faça o teste de conectividade, individual ou de todas as unidades. Para consultar inventário pela API, selecione um NVR e informe a credencial de consulta na janela local. Confirme o endpoint correto. HTTPS com certificado válido é o padrão; HTTP exige autorização explícita e deve ser usado apenas em rede confiável.
-4. Consulte o inventário, teste o ping das câmeras da LAN cadastrada e exporte resultados TXT. O histórico e inventário permanecem no SQLite local.
-
-## Segurança e limites
-- Não inclui credenciais, DDNS reais ou dados de clientes no Git. Dados em data/ e reports/ ignorados.
-- Senhas apenas em memória nesta versão, sem persistência. Não reutiliza automaticamente credenciais em vários equipamentos.
-- Consultas GET somente leitura, sem streams ou alterações de configuração; sem redirecionamentos, proxies ambientais ou tentativas repetidas de senha. O HTTP Digest é suportado; não envia Basic por HTTP.
-- Falha 401 após autenticação indica credencial rejeitada ou restrição de acesso; 403 indica acesso negado. APIs incompatíveis não são classificadas como senha incorreta.
-- DNS, TCP e ICMP não provam que um túnel VPN está ativo. Diagnóstico é indício, não confirmação. DDNS pode apontar para roteador NAT; endereço público não identifica necessariamente um NVR.
-- As câmeras PoE podem não ter rota direta. Ping sem resposta não comprova equipamento desligado. Não testa gravação ou vídeo.
-- Integrações dependem de firmware. Não houve validação nos NVRs reais. Não expor novas portas à internet.
-
-## Referências técnicas
-- Hikvision ISAPI: https://github.com/aaron-lopes-eng/Hikvision-DVR-NVR-ISAPI
-- Dahua CGI: https://github.com/dannielperez/pydahua
-
-## Validação
-A execução gráfica e os testes em equipamentos reais ainda precisam ser validados no ambiente Windows do operador.
