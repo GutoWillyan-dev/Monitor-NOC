@@ -73,10 +73,11 @@ def dns(host):
         return "SEM RESOLUCAO"
 
 def endpoint(value):
-    p = urlsplit(value)
+    p = urlsplit(value if '://' in value else 'http://' + value)
     if p.scheme not in ("http","https") or not p.hostname or p.username or p.password or p.path not in ("","/") or p.query or p.fragment:
-        raise ValueError("Informe http(s)://host:porta, sem credenciais ou caminhos")
-    return p.hostname, p.port or (443 if p.scheme=="https" else 80)
+        raise ValueError("Informe IP:porta ou DDNS:porta, sem credenciais ou caminhos")
+    if not 0 < (p.port or 1) <= 65535: raise ValueError('Porta invalida')
+    return p.hostname, p.port or (443 if p.scheme=="https" else 9090)
 
 def tcp(host,port):
     try:
