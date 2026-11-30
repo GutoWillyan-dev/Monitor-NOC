@@ -1,275 +1,156 @@
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
-import threading
-import queue
+from tkinter import ttk, filedialog, messagebox
 from pathlib import Path
-from urllib.parse import urlsplit
-import core
-import discovery
+from datetime import datetime
+import threading, queue
+import core, discovery
 
-class App(tk.Tk):
+class MonitorNOC(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Monitor NOC | 0.6")
-        self.geometry("1160x760")
-        self.minsize(850,560)
-        self.configure(bg="#eef2f7")
-        self.events=queue.Queue()
-        self.busy=False
-        self.buttons=[]
-        self.session_user=""
-        self.session_password=""
-        style=ttk.Style(self)
-        style.theme_use("clam")
-        style.configure("Treeview",rowheight=28)
-        style.configure("TButton",padding=7)
-        header=tk.Frame(self,bg="#14263d",padx=18,pady=15)
-        header.pack(fill="x")
-        tk.Label(header,text="MONITOR NOC",font=("Segoe UI",20,"bold"),fg="white",bg="#14263d").pack(anchor="w")
-        tk.Label(header,text="Conectividade LAN / VPN e canais via DDNS",fg="#b9d0e9",bg="#14263d").pack(anchor="w")
-        bar=ttk.Frame(self,padding=8); bar.pack(fill="x")
-        for label,command in [("Importar unidades",self.import_file),("Cadastrar NVR",self.add_nvr),("Equipamentos LAN",self.edit_inventory),("Credenciais",self.configure_credentials),("Testar selecionada",lambda:self.test(False)),("Histórico",self.history),("Exportar TXT",self.export),("Copiar",self.copy)]:
-            b=ttk.Button(bar,text=label,command=command); b.pack(side="left",padx=2); self.buttons.append(b)
-        searchbar=ttk.Frame(self,padding=(10,0,10,8)); searchbar.pack(fill="x")
-        ttk.Label(searchbar,text="Buscar unidade:").pack(side="left")
-        self.search=tk.StringVar()
-        ttk.Entry(searchbar,textvariable=self.search,width=35).pack(side="left",padx=8)
+        self.title("Monitor NOC | Inventário")
+        self.geometry("1180x760"); self.minsize(900,600)
+        self.events=queue.Queue(); self.busy=False
+        style=ttk.Style(self); style.theme_use("clam")
+        style.configure("Treeview",rowheight=29); style.configure("TButton",padding=8)
+        header=tk.Frame(self,bg="#14263d",padx=22,pady=17); header.pack(fill="x")
+        tk.Label(header,text="MONITOR NOC",font=("Segoe UI",22,"bold"),fg="white",bg="#14263d").pack(anchor="w")
+        tk.Label(header,text="Inventário de unidades • NVRs • Canais IP / DDNS / VPN",fg="#bdd1e6",bg="#14263d").pack(anchor="w")
+        bar=ttk.Frame(self,padding=12); bar.pack(fill="x")
+        self.import_btn=ttk.Button(bar,text="＋ Importar planilhas",command=self.import_files); self.import_btn.pack(side="left",padx=4)
+        self.test_btn=ttk.Button(bar,text="Testar unidade",command=self.test_selected); self.test_btn.pack(side="left",padx=4)
+        ttk.Button(bar,text="Atualizar",command=self.refresh).pack(side="left",padx=4)
+        ttk.Button(bar,text="Histórico",command=self.history).pack(side="left",padx=4)
+        ttk.Button(bar,text="Exportar TXT",command=self.export).pack(side="left",padx=4)
+        self.search=tk.StringVar(); ttk.Entry(bar,textvariable=self.search,width=24).pack(side="right")
+        ttk.Label(bar,text="Buscar:").pack(side="right")
         self.search.trace_add("write",lambda *_:self.refresh())
-        self.summary=tk.StringVar()
-        ttk.Label(searchbar,textvariable=self.summary).pack(side="right")
-        pane=ttk.Panedwindow(self,orient="vertical"); pane.pack(fill="both",expand=True,padx=10)
-        top=ttk.Frame(pane); pane.add(top,weight=2)
-        cols=("sigla","nome","ddns","modelo","nvrs","status")
-        self.tree=ttk.Treeview(top,columns=cols,show="headings",selectmode="browse")
-        for k,title,w in zip(cols,("Sigla","Unidade","DDNS","Modelo informado","NVRs","Último teste"),(75,220,220,175,65,140)):
-            self.tree.heading(k,text=title); self.tree.column(k,width=w,minwidth=50)
-        scroll=ttk.Scrollbar(top,command=self.tree.yview); self.tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right",fill="y"); self.tree.pack(fill="both",expand=True)
-        self.tree.bind("<<TreeviewSelect>>",self.show_nvrs)
-        bottom=ttk.Frame(pane); pane.add(bottom,weight=3)
-        self.nvr_info=tk.StringVar(value="Selecione uma unidade.")
-        ttk.Label(bottom,textvariable=self.nvr_info,wraplength=1000).pack(anchor="w",pady=5)
-        self.output=tk.Text(bottom,bg="#101e30",fg="#edf4ff",font=("Consolas",10),wrap="word",height=15,state="disabled")
-        sb=ttk.Scrollbar(bottom,command=self.output.yview); self.output.configure(yscrollcommand=sb.set)
-        sb.pack(side="right",fill="y"); self.output.pack(fill="both",expand=True)
-        for tag,fg in [("ok","#78e3a1"),("bad","#ff8b8b"),("warn","#ffd37b"),("head","#79d8ff")]:
-            self.output.tag_config(tag,foreground=fg)
+        self.tabs=ttk.Notebook(self); self.tabs.pack(fill="both",expand=True,padx=12,pady=6)
+        inv=ttk.Frame(self.tabs); self.tabs.add(inv,text="Unidades e equipamentos")
+        self.units=ttk.Treeview(inv,columns=("code","name","ddns","model","nvrs","cams","last"),show="headings",height=12)
+        for key,title,width in [("code","Sigla",80),("name","Unidade",220),("ddns","DDNS / acesso",240),("model","Modelo NVR",170),("nvrs","NVRs",60),("cams","Câmeras",70),("last","Último teste",145)]:
+            self.units.heading(key,text=title); self.units.column(key,width=width)
+        self.units.pack(fill="both",expand=True,padx=5,pady=5); self.units.bind("<<TreeviewSelect>>",self.show_devices)
+        ttk.Label(inv,text="Equipamentos cadastrados",font=("Segoe UI",10,"bold")).pack(anchor="w",padx=6)
+        self.devices=ttk.Treeview(inv,columns=("kind","label","address","stream","user","protocol"),show="headings",height=9)
+        for key,title,width in [("kind","Tipo",75),("label","Identificação",180),("address","IP / DDNS",220),("stream","Transmissão",300),("user","Usuário",120),("protocol","Protocolo",85)]:
+            self.devices.heading(key,text=title); self.devices.column(key,width=width)
+        self.devices.pack(fill="both",expand=True,padx=5,pady=5)
+        out=ttk.Frame(self.tabs); self.tabs.add(out,text="Resultados e histórico")
+        self.output=tk.Text(out,bg="#101e30",fg="#edf4ff",font=("Consolas",10),wrap="word",padx=12,pady=12)
+        self.output.pack(fill="both",expand=True)
         foot=ttk.Frame(self,padding=8); foot.pack(fill="x")
-        self.status=tk.StringVar(value="Pronto")
-        ttk.Label(foot,textvariable=self.status).pack(side="left")
-        self.progress=ttk.Progressbar(foot,length=240,mode="determinate"); self.progress.pack(side="right")
-        added=core.seed_default_nvrs()
-        self.refresh()
-        if added: self.status.set(f"{added} NVRs cadastrados automaticamente via DDNS:9090.")
-        self.after(100,self.poll)
+        self.status=tk.StringVar(value="Importe uma planilha para começar."); ttk.Label(foot,textvariable=self.status).pack(side="left")
+        self.progress=ttk.Progressbar(foot,length=200,mode="indeterminate"); self.progress.pack(side="right")
+        self.refresh(); self.after(100,self.poll)
 
     def selected(self):
-        sel=self.tree.selection()
-        if not sel:
-            messagebox.showinfo("Monitor NOC","Selecione uma unidade."); return None
-        with core.db() as c:
-            return c.execute("SELECT * FROM units WHERE id=?",(sel[0],)).fetchone()
+        return self.units.selection()[0] if self.units.selection() else None
 
     def refresh(self):
-        keep=self.tree.selection()
-        self.tree.delete(*self.tree.get_children())
-        q=self.search.get().casefold()
+        selected=self.selected(); self.units.delete(*self.units.get_children()); q=self.search.get().casefold()
         with core.db() as c:
-            rows=c.execute("""SELECT u.*, (SELECT count(*) FROM nvrs n WHERE n.unit=u.id) AS total,
-                (SELECT max(time) FROM history h WHERE h.unit=u.id) AS last
-                FROM units u ORDER BY u.name""").fetchall()
+            rows=c.execute("""SELECT u.*,(SELECT count(*) FROM nvrs n WHERE n.unit=u.id) nvrs,
+            (SELECT count(*) FROM cameras ca JOIN nvrs n ON n.id=ca.nvr WHERE n.unit=u.id) cams,
+            (SELECT max(time) FROM history h WHERE h.unit=u.id) last FROM units u ORDER BY u.name""").fetchall()
         for r in rows:
             if q and q not in " ".join(str(r[k] or "") for k in ("id","name","ddns","model")).casefold(): continue
-            self.tree.insert("","end",iid=r["id"],values=(r["id"],r["name"],r["ddns"],r["model"],r["total"],r["last"] or "Não testada"))
-        self.summary.set(f"{len(rows)} unidades | {sum(r['total'] for r in rows)} NVRs cadastrados")
-        if keep and self.tree.exists(keep[0]): self.tree.selection_set(keep[0])
+            self.units.insert("","end",iid=r["id"],values=(r["id"],r["name"],r["ddns"],r["model"],r["nvrs"],r["cams"],r["last"] or "Não testada"))
+        if selected and self.units.exists(selected): self.units.selection_set(selected); self.show_devices()
+        elif self.units.get_children(): self.units.selection_set(self.units.get_children()[0]); self.show_devices()
+        self.status.set(f"{len(rows)} unidade(s) cadastrada(s) • {sum(r['nvrs'] for r in rows)} NVR(s) • {sum(r['cams'] for r in rows)} câmera(s)")
 
-    def show_nvrs(self,event=None):
-        sel=self.tree.selection()
-        if not sel: return
+    def show_devices(self,event=None):
+        unit=self.selected(); self.devices.delete(*self.devices.get_children())
+        if not unit:return
         with core.db() as c:
-            rows=c.execute("SELECT * FROM nvrs WHERE unit=?",(sel[0],)).fetchall()
-        self.nvr_info.set(" | ".join(f"{r['label']}: {r['private_url'] or '-'} / {r['public_url'] or '-'}" for r in rows) or "NVR pendente de cadastro. DDNS/LAN da unidade não identificam a porta e IP do NVR.")
+            for n in c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY label",(unit,)).fetchall():
+                self.devices.insert("","end",values=("NVR",n["label"],n["public_url"] or n["private_url"],"",n["username"],n["protocol"]))
+                for cam in c.execute("SELECT * FROM cameras WHERE nvr=? ORDER BY channel",(n["id"],)).fetchall():
+                    self.devices.insert("","end",values=("Câmera",cam["channel"]+" - "+cam["name"],cam["ip"],cam["stream_url"],cam["username"],cam["protocol"]))
 
-    def import_file(self):
-        p=filedialog.askopenfilename(filetypes=[("Base de unidades","*.csv *.md"),("Todos","*.*")])
-        if p:
-            try:
-                n=core.import_units(p); self.refresh(); self.status.set(f"{n} unidades importadas/atualizadas.")
-            except Exception as e: messagebox.showerror("Importação",str(e))
+    def import_files(self):
+        paths=filedialog.askopenfilenames(title="Selecione as planilhas das unidades",filetypes=[("Planilhas","*.xlsx *.csv *.md"),("Todos","*.*")])
+        if not paths:return
+        def work():
+            totals={"units":0,"nvrs":0,"cameras":0,"errors":0}
+            for path in paths:
+                try:
+                    r=core.import_equipment_file(path)
+                    for k in ("units","nvrs","cameras"): totals[k]+=r[k]
+                    self.events.put(("line",f"IMPORTADO | {Path(path).name} | {r['units']} unidade(s), {r['nvrs']} NVR(s), {r['cameras']} câmera(s)"))
+                except Exception as e:
+                    totals["errors"]+=1; self.events.put(("line",f"ERRO | {Path(path).name} | {e}"))
+            self.events.put(("imported",totals))
+        self.run(work)
 
-    def add_nvr(self):
-        u=self.selected()
-        if not u: return
-        label=simpledialog.askstring("NVR","Identificação (ex.: NVR 01)",initialvalue="NVR 01",parent=self)
-        if not label or not label.strip(): return
+    def run(self,work):
+        if self.busy:return
+        self.busy=True; self.import_btn.configure(state="disabled"); self.test_btn.configure(state="disabled")
+        self.progress.start(10); self.output.delete("1.0","end"); self.tabs.select(1)
+        def target():
+            try:work()
+            except Exception as e:self.events.put(("line","ERRO: "+str(e)))
+            finally:self.events.put(("done",None))
+        threading.Thread(target=target,daemon=True).start()
+
+    def test_selected(self):
+        unit=self.selected()
+        if not unit:messagebox.showinfo("Monitor NOC","Selecione uma unidade.");return
         with core.db() as c:
-            old=c.execute("SELECT * FROM nvrs WHERE unit=? AND label=?",(u["id"],label.strip())).fetchone()
-        private=simpledialog.askstring("Acesso VPN","IP:porta (ex.: 10.0.0.10:9090). Vazio se não houver.",initialvalue=old["private_url"] if old else "",parent=self)
-        if private is None: return
-        public=simpledialog.askstring("Acesso DDNS","DDNS:porta. Vazio se não houver.",initialvalue=old["public_url"] if old else (u["ddns"]+":9090" if u["ddns"] else ""),parent=self)
-        if public is None: return
-        try:
-            if not private.strip() and not public.strip(): raise ValueError("Informe pelo menos um acesso.")
-            for value in (private,public):
-                if value.strip(): core.endpoint(value.strip())
-            with core.db() as c:
-                c.execute("""INSERT INTO nvrs(unit,label,private_url,public_url) VALUES(?,?,?,?)
-                    ON CONFLICT(unit,label) DO UPDATE SET private_url=excluded.private_url,public_url=excluded.public_url""",(u["id"],label.strip(),private.strip(),public.strip()))
-            self.refresh(); self.show_nvrs(); self.status.set("NVR salvo.")
-        except ValueError as e: messagebox.showerror("Cadastro",str(e))
+            u=c.execute("SELECT * FROM units WHERE id=?",(unit,)).fetchone()
+            nvrs=c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY label",(unit,)).fetchall()
+        if not nvrs:messagebox.showwarning("NVR","Nenhum NVR identificado na planilha.");return
+        def work():
+            lines=[f"===== {u['id']} - {u['name']} ====="]
+            for n in nvrs:
+                lines.append("\n===== "+n["label"]+" =====")
+                endpoint=n["public_url"] or n["private_url"]
+                if not endpoint:lines.append("ENDEREÇO NÃO CADASTRADO");continue
+                host,port=core.endpoint(endpoint); ok=core.tcp(host,port)
+                lines.append(f"{host}:{port} | "+("TCP ACESSÍVEL" if ok else "SEM CONEXÃO TCP"))
+                if not ok:continue
+                user,password=core.get_nvr_credentials(n)
+                if not user or not password:lines.append("CANAIS NÃO CONSULTADOS | Credencial não encontrada no Gerenciador de Credenciais do Windows.");continue
+                try:
+                    url,states,notes=discovery.status_only(endpoint,u["model"] or "",user,password,True)
+                    lines.append("PROTOCOLO | "+url);lines.extend(notes)
+                    for ch,state in sorted(states.items(),key=lambda x:str(x[0])):lines.append(f"CANAL {ch} | {state}")
+                    if states:
+                        on=sum(v=="ONLINE" for v in states.values());off=sum(v=="OFFLINE" for v in states.values())
+                        lines.append(f"TOTAL {len(states)} | ONLINE {on} | OFFLINE {off} | INDETERMINADOS {len(states)-on-off}")
+                    else:lines.append("STATUS INDETERMINADO | NVR acessível, mas sem estados de canais reconhecidos.")
+                except Exception as e:lines.append("FALHA NA CONSULTA | "+type(e).__name__+": "+str(e))
+            result="\n".join(lines)
+            with core.db() as c:c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),unit,result))
+            self.events.put(("line",result))
+        self.run(work)
 
-    def append(self,text,clear=False):
-        self.output.configure(state="normal")
-        if clear: self.output.delete("1.0","end")
-        for line in text.splitlines():
-            tag="head" if line.startswith("=====") else "bad" if any(x in line for x in ("SEM RESPOSTA","SEM CONEXAO","REJEITADA","NEGADO","ERRO","| OFFLINE")) else "warn" if any(x in line for x in ("INDICIO","PENDENTE","INSTAVEL","NAO ")) else "ok" if any(x in line for x in ("ONLINE","TCP ACESSIVEL","INVENTARIO OBTIDO")) else ""
-            self.output.insert("end",line+"\n",tag)
-        self.output.insert("end","\n"); self.output.see("end"); self.output.configure(state="disabled")
+    def history(self):
+        unit=self.selected()
+        if not unit:messagebox.showinfo("Histórico","Selecione uma unidade.");return
+        with core.db() as c:rows=c.execute("SELECT time,result FROM history WHERE unit=? ORDER BY time DESC LIMIT 30",(unit,)).fetchall()
+        self.output.delete("1.0","end")
+        for r in rows:self.output.insert("end",r["time"]+"\n"+r["result"]+"\n\n")
+        self.tabs.select(1)
 
-    def start(self,work,total):
-        if self.busy: return
-        self.busy=True
-        for b in self.buttons: b.configure(state="disabled")
-        self.progress.configure(maximum=max(1,total),value=0)
-        self.status.set("Verificando..."); self.append("",True)
-        def run():
-            try: work()
-            except Exception as e: self.events.put(("line","ERRO: "+type(e).__name__))
-            finally: self.events.put(("done",None))
-        threading.Thread(target=run,daemon=True).start()
+    def export(self):
+        data=self.output.get("1.0","end-1c")
+        if not data.strip():messagebox.showinfo("Exportar","Não há resultados para exportar.");return
+        p=filedialog.asksaveasfilename(defaultextension=".txt",filetypes=[("Texto","*.txt")])
+        if p:Path(p).write_text(data,encoding="utf-8");self.status.set("Relatório exportado.")
 
     def poll(self):
         while True:
-            try: kind,value=self.events.get_nowait()
-            except queue.Empty: break
-            if kind=="line": self.append(value)
-            elif kind=="progress": self.progress["value"]=value
+            try:kind,value=self.events.get_nowait()
+            except queue.Empty:break
+            if kind=="line":self.output.insert("end",value+"\n");self.output.see("end")
+            elif kind=="imported":
+                self.refresh();self.status.set(f"Importação: {value['units']} unidade(s), {value['nvrs']} NVR(s), {value['cameras']} câmera(s), {value['errors']} erro(s)")
+                messagebox.showinfo("Importação concluída",self.status.get())
             elif kind=="done":
-                self.busy=False
-                for b in self.buttons: b.configure(state="normal")
-                self.status.set("Execução encerrada. Consulte os resultados.")
-                self.refresh(); self.show_nvrs()
+                self.busy=False;self.progress.stop();self.import_btn.configure(state="normal");self.test_btn.configure(state="normal")
+                self.refresh()
         self.after(100,self.poll)
 
-    def configure_credentials(self):
-        user=simpledialog.askstring("Credenciais locais","Usuário de consulta",initialvalue=self.session_user,parent=self)
-        if not user: return False
-        password=simpledialog.askstring("Credenciais locais","Senha de consulta (somente nesta sessão)",show="*",parent=self)
-        if not password: return False
-        self.session_user=user
-        self.session_password=password
-        return True
-
-    def edit_inventory(self):
-        u=self.selected()
-        if not u: return
-        if not u["lan"]:
-            messagebox.showinfo("LAN","Unidade sem faixa LAN cadastrada."); return
-        win=tk.Toplevel(self); win.title("Equipamentos LAN confirmados"); win.transient(self); win.grab_set()
-        ttk.Label(win,text=f"{u['name']} | {u['lan']}\nUma linha por equipamento: NOME,IP\nOu intervalo: CAM,141-147 (somente rede /24 e IPs confirmados)").pack(padx=12,pady=8)
-        field=tk.Text(win,width=65,height=16); field.pack(padx=12,pady=8)
-        for row in core.get_ping_inventory(u):
-            field.insert("end",f"{row['name']},{row['ip']}\n")
-        def save():
-            import ipaddress
-            try:
-                net=ipaddress.ip_network(u["lan"],strict=False)
-                items=[]
-                for line in field.get("1.0","end").splitlines():
-                    if not line.strip(): continue
-                    name,ip=map(str.strip,line.split(",",1))
-                    if not name: raise ValueError("Nome vazio")
-                    if "-" in ip:
-                        lo,hi=map(int,ip.split("-",1))
-                        if net.version!=4 or net.prefixlen!=24 or not 1<=lo<=hi<=254:
-                            raise ValueError("Intervalo inválido")
-                        items.extend((f"{name}{i:02}",str(net.network_address+j)) for i,j in enumerate(range(lo,hi+1),1))
-                    else:
-                        items.append((name,ip))
-                core.save_ping_inventory(u,items)
-                win.destroy(); self.status.set(f"{len(items)} equipamentos LAN salvos.")
-            except ValueError as e: messagebox.showerror("Cadastro LAN",str(e),parent=win)
-        ttk.Button(win,text="Salvar inventário confirmado",command=save).pack(pady=10)
-
-    def test(self,all_units=False):
-        u=self.selected()
-        if not u: return
-        with core.db() as c:
-            rows=c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY id",(u["id"],)).fetchall()
-        inventory=core.get_ping_inventory(u)
-        has_public=any(n["public_url"] for n in rows)
-        query_public=False
-        if has_public:
-            query_public=messagebox.askyesno("DDNS","Consultar também os canais do NVR pelo DDNS? Selecione Não para realizar somente os testes de rede.")
-            if query_public and not (self.session_user and self.session_password):
-                query_public=self.configure_credentials()
-            if query_public:
-                query_public=messagebox.askyesno("HTTP","Permitir consulta HTTP sem TLS neste NVR autorizado? Use apenas em rede confiável.")
-        username,password=self.session_user,self.session_password
-        def work():
-            lines=[f"===== {u['id']} - {u['name']} ====="]
-            lan_lines,lan_ok=core.ping_report(u)
-            lines.extend(lan_lines)
-            for n in rows:
-                lines.append(f"===== {n['label']} =====")
-                private_ok=None
-                public_ok=None
-                for key in ("private_url","public_url"):
-                    if not n[key]: continue
-                    host,port=core.endpoint(n[key])
-                    if key=="private_url":
-                        import ipaddress
-                        try:
-                            ip=ipaddress.ip_address(host)
-                            if not u["lan"] or ip not in ipaddress.ip_network(u["lan"],strict=False):
-                                raise ValueError()
-                        except ValueError:
-                            lines.append("VPN | NAO TESTADA: IP interno não confirmado")
-                            continue
-                        private_ok=core.tcp(host,port)
-                        lines.append(f"VPN | {host}:{port} | "+("TCP ACESSIVEL" if private_ok else "TCP SEM CONEXAO"))
-                    else:
-                        public_ok=core.tcp(host,port)
-                        lines.append(f"DDNS | {host}:{port} | "+("TCP ACESSIVEL" if public_ok else "TCP SEM CONEXAO"))
-                if public_ok is True and (private_ok is False or lan_ok is False):
-                    lines.append("INDICIO: verificar rota interna, VPN ou bloqueio ICMP/TCP.")
-                if n["public_url"] and query_public and public_ok:
-                    try:
-                        url,states,notes=discovery.status_only(n["public_url"],u["model"],username,password,True)
-                        lines.extend([url]+notes)
-                        if states:
-                            lines.append("===== ESTADOS INFORMADOS PELO NVR =====")
-                            lines.extend(f"CANAL {k} | {v}" for k,v in states.items())
-                            lines.append(f"Total retornado: {len(states)} | Online: {sum(v=='ONLINE' for v in states.values())} | Offline: {sum(v=='OFFLINE' for v in states.values())} | Indeterminados: {sum(v=='INDETERMINADO' for v in states.values())}")
-                        else:
-                            lines.append("STATUS INDETERMINADO | API sem estados confirmados")
-                    except Exception as e:
-                        lines.append("ERRO DE CONSULTA: "+type(e).__name__)
-                elif n["public_url"]:
-                    lines.append("ESTADO DOS CANAIS VIA DDNS NAO CONSULTADO")
-            result="\n".join(lines)
-            from datetime import datetime
-            with core.db() as c:
-                c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),u["id"],result))
-            self.events.put(("line",result))
-            self.events.put(("progress",1))
-        self.start(work,1)
-
-    def history(self):
-        u=self.selected()
-        if not u: return
-        with core.db() as c: rows=c.execute("SELECT * FROM history WHERE unit=? ORDER BY time DESC LIMIT 20",(u["id"],)).fetchall()
-        self.append("\n\n".join(r["time"]+"\n"+r["result"] for r in rows) or "Sem histórico.",True)
-
-    def export(self):
-        p=filedialog.asksaveasfilename(defaultextension=".txt",filetypes=[("Texto","*.txt")])
-        if p:
-            try: Path(p).write_text(self.output.get("1.0","end-1c"),encoding="utf-8"); self.status.set("Relatório exportado.")
-            except OSError as e: messagebox.showerror("Exportação",str(e))
-
-    def copy(self):
-        self.clipboard_clear(); self.clipboard_append(self.output.get("1.0","end-1c")); self.status.set("Resultado copiado.")
-
-if __name__=="__main__":
-    App().mainloop()
+if __name__=="__main__":MonitorNOC().mainloop()
