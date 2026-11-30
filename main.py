@@ -10,7 +10,7 @@ import discovery
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Monitor NOC | 0.5")
+        self.title("Monitor NOC | 0.6")
         self.geometry("1160x760")
         self.minsize(850,560)
         self.configure(bg="#eef2f7")
@@ -26,9 +26,9 @@ class App(tk.Tk):
         header=tk.Frame(self,bg="#14263d",padx=18,pady=15)
         header.pack(fill="x")
         tk.Label(header,text="MONITOR NOC",font=("Segoe UI",20,"bold"),fg="white",bg="#14263d").pack(anchor="w")
-        tk.Label(header,text="Consulta de canais de NVR  |  DDNS",fg="#b9d0e9",bg="#14263d").pack(anchor="w")
+        tk.Label(header,text="Conectividade LAN / VPN e canais via DDNS",fg="#b9d0e9",bg="#14263d").pack(anchor="w")
         bar=ttk.Frame(self,padding=8); bar.pack(fill="x")
-        for label,command in [("Importar unidades",self.import_file),("Cadastrar NVR",self.add_nvr),("Credenciais",self.configure_credentials),("Testar selecionada",lambda:self.test(False)),("Histórico",self.history),("Exportar TXT",self.export),("Copiar",self.copy)]:
+        for label,command in [("Importar unidades",self.import_file),("Cadastrar NVR",self.add_nvr),("Equipamentos LAN",self.edit_inventory),("Credenciais",self.configure_credentials),("Testar selecionada",lambda:self.test(False)),("Histórico",self.history),("Exportar TXT",self.export),("Copiar",self.copy)]:
             b=ttk.Button(bar,text=label,command=command); b.pack(side="left",padx=2); self.buttons.append(b)
         searchbar=ttk.Frame(self,padding=(10,0,10,8)); searchbar.pack(fill="x")
         ttk.Label(searchbar,text="Buscar unidade:").pack(side="left")
@@ -161,44 +161,100 @@ class App(tk.Tk):
         self.session_password=password
         return True
 
-    def test(self,all_units):
-        if all_units:
-            messagebox.showinfo("Monitor NOC","Nesta versão, selecione a unidade para consultar seus canais individualmente.")
-            return
+    def edit_inventory(self):
+        u=self.selected()
+        if not u: return
+        if not u["lan"]:
+            messagebox.showinfo("LAN","Unidade sem faixa LAN cadastrada."); return
+        win=tk.Toplevel(self); win.title("Equipamentos LAN confirmados"); win.transient(self); win.grab_set()
+        ttk.Label(win,text=f"{u['name']} | {u['lan']}\nUma linha por equipamento: NOME,IP\nOu intervalo: CAM,141-147 (somente rede /24 e IPs confirmados)").pack(padx=12,pady=8)
+        field=tk.Text(win,width=65,height=16); field.pack(padx=12,pady=8)
+        for row in core.get_ping_inventory(u):
+            field.insert("end",f"{row['name']},{row['ip']}\n")
+        def save():
+            import ipaddress
+            try:
+                net=ipaddress.ip_network(u["lan"],strict=False)
+                items=[]
+                for line in field.get("1.0","end").splitlines():
+                    if not line.strip(): continue
+                    name,ip=map(str.strip,line.split(",",1))
+                    if not name: raise ValueError("Nome vazio")
+                    if "-" in ip:
+                        lo,hi=map(int,ip.split("-",1))
+                        if net.version!=4 or net.prefixlen!=24 or not 1<=lo<=hi<=254:
+                            raise ValueError("Intervalo inválido")
+                        items.extend((f"{name}{i:02}",str(net.network_address+j)) for i,j in enumerate(range(lo,hi+1),1))
+                    else:
+                        items.append((name,ip))
+                core.save_ping_inventory(u,items)
+                win.destroy(); self.status.set(f"{len(items)} equipamentos LAN salvos.")
+            except ValueError as e: messagebox.showerror("Cadastro LAN",str(e),parent=win)
+        ttk.Button(win,text="Salvar inventário confirmado",command=save).pack(pady=10)
+
+    def test(self,all_units=False):
         u=self.selected()
         if not u: return
         with core.db() as c:
-            rows=c.execute("SELECT * FROM nvrs WHERE unit=? AND public_url<>'' ORDER BY id",(u["id"],)).fetchall()
-        if not rows:
-            messagebox.showinfo("Monitor NOC","Cadastre o DDNS e a porta do NVR."); return
-        if not self.session_user or not self.session_password:
-            if not self.configure_credentials(): return
-        if not messagebox.askyesno("Consulta DDNS","Consultar somente o NVR selecionado com as credenciais da sessão? HTTP sem TLS pode expor informações; autorize apenas em rede confiável."): return
+            rows=c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY id",(u["id"],)).fetchall()
+        inventory=core.get_ping_inventory(u)
+        has_public=any(n["public_url"] for n in rows)
+        query_public=False
+        if has_public:
+            query_public=messagebox.askyesno("DDNS","Consultar também os canais do NVR pelo DDNS? Selecione Não para realizar somente os testes de rede.")
+            if query_public and not (self.session_user and self.session_password):
+                query_public=self.configure_credentials()
+            if query_public:
+                query_public=messagebox.askyesno("HTTP","Permitir consulta HTTP sem TLS neste NVR autorizado? Use apenas em rede confiável.")
         username,password=self.session_user,self.session_password
         def work():
-            for i,n in enumerate(rows,1):
-                lines=[f"===== {u['id']} - {u['name']} / {n['label']} ====="]
-                try:
-                    url,states,notes=discovery.status_only(n["public_url"],u["model"],username,password,True)
-                    lines += [url]+notes
-                    if states:
-                        lines += [f"CANAL {k} | {v}" for k,v in states.items()]
-                        lines += ["===== RESUMO DOS CANAIS RETORNADOS =====",
-                            f"Total: {len(states)}",
-                            f"Online: {sum(v=='ONLINE' for v in states.values())}",
-                            f"Offline: {sum(v=='OFFLINE' for v in states.values())}",
-                            f"Indeterminados: {sum(v=='INDETERMINADO' for v in states.values())}"]
+            lines=[f"===== {u['id']} - {u['name']} ====="]
+            lan_lines,lan_ok=core.ping_report(u)
+            lines.extend(lan_lines)
+            for n in rows:
+                lines.append(f"===== {n['label']} =====")
+                private_ok=None
+                public_ok=None
+                for key in ("private_url","public_url"):
+                    if not n[key]: continue
+                    host,port=core.endpoint(n[key])
+                    if key=="private_url":
+                        import ipaddress
+                        try:
+                            ip=ipaddress.ip_address(host)
+                            if not u["lan"] or ip not in ipaddress.ip_network(u["lan"],strict=False):
+                                raise ValueError()
+                        except ValueError:
+                            lines.append("VPN | NAO TESTADA: IP interno não confirmado")
+                            continue
+                        private_ok=core.tcp(host,port)
+                        lines.append(f"VPN | {host}:{port} | "+("TCP ACESSIVEL" if private_ok else "TCP SEM CONEXAO"))
                     else:
-                        lines.append("STATUS INDETERMINADO | Nenhum estado confirmado")
-                except Exception as e:
-                    lines.append("ERRO DE CONSULTA: "+type(e).__name__)
-                result="\n".join(lines)
-                from datetime import datetime
-                with core.db() as c:
-                    c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),u["id"],result))
-                self.events.put(("line",result))
-                self.events.put(("progress",i))
-        self.start(work,len(rows))
+                        public_ok=core.tcp(host,port)
+                        lines.append(f"DDNS | {host}:{port} | "+("TCP ACESSIVEL" if public_ok else "TCP SEM CONEXAO"))
+                if public_ok is True and (private_ok is False or lan_ok is False):
+                    lines.append("INDICIO: verificar rota interna, VPN ou bloqueio ICMP/TCP.")
+                if n["public_url"] and query_public and public_ok:
+                    try:
+                        url,states,notes=discovery.status_only(n["public_url"],u["model"],username,password,True)
+                        lines.extend([url]+notes)
+                        if states:
+                            lines.append("===== ESTADOS INFORMADOS PELO NVR =====")
+                            lines.extend(f"CANAL {k} | {v}" for k,v in states.items())
+                            lines.append(f"Total retornado: {len(states)} | Online: {sum(v=='ONLINE' for v in states.values())} | Offline: {sum(v=='OFFLINE' for v in states.values())} | Indeterminados: {sum(v=='INDETERMINADO' for v in states.values())}")
+                        else:
+                            lines.append("STATUS INDETERMINADO | API sem estados confirmados")
+                    except Exception as e:
+                        lines.append("ERRO DE CONSULTA: "+type(e).__name__)
+                elif n["public_url"]:
+                    lines.append("ESTADO DOS CANAIS VIA DDNS NAO CONSULTADO")
+            result="\n".join(lines)
+            from datetime import datetime
+            with core.db() as c:
+                c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),u["id"],result))
+            self.events.put(("line",result))
+            self.events.put(("progress",1))
+        self.start(work,1)
 
     def history(self):
         u=self.selected()
