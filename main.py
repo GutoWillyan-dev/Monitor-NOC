@@ -10,7 +10,7 @@ import discovery
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Monitor NOC | 0.4")
+        self.title("Monitor NOC | 0.5")
         self.geometry("1160x760")
         self.minsize(850,560)
         self.configure(bg="#eef2f7")
@@ -26,9 +26,9 @@ class App(tk.Tk):
         header=tk.Frame(self,bg="#14263d",padx=18,pady=15)
         header.pack(fill="x")
         tk.Label(header,text="MONITOR NOC",font=("Segoe UI",20,"bold"),fg="white",bg="#14263d").pack(anchor="w")
-        tk.Label(header,text="Inventário e diagnóstico de conectividade  |  VPN / DDNS",fg="#b9d0e9",bg="#14263d").pack(anchor="w")
+        tk.Label(header,text="Consulta de canais de NVR  |  DDNS",fg="#b9d0e9",bg="#14263d").pack(anchor="w")
         bar=ttk.Frame(self,padding=8); bar.pack(fill="x")
-        for label,command in [("Importar unidades",self.import_file),("Cadastrar NVR",self.add_nvr),("Descobrir câmeras",self.discover),("Testar selecionada",lambda:self.test(False)),("Testar todas",lambda:self.test(True)),("Histórico",self.history),("Exportar TXT",self.export),("Copiar",self.copy)]:
+        for label,command in [("Importar unidades",self.import_file),("Cadastrar NVR",self.add_nvr),("Credenciais",self.configure_credentials),("Testar selecionada",lambda:self.test(False)),("Histórico",self.history),("Exportar TXT",self.export),("Copiar",self.copy)]:
             b=ttk.Button(bar,text=label,command=command); b.pack(side="left",padx=2); self.buttons.append(b)
         searchbar=ttk.Frame(self,padding=(10,0,10,8)); searchbar.pack(fill="x")
         ttk.Label(searchbar,text="Buscar unidade:").pack(side="left")
@@ -152,69 +152,53 @@ class App(tk.Tk):
                 self.refresh(); self.show_nvrs()
         self.after(100,self.poll)
 
+    def configure_credentials(self):
+        user=simpledialog.askstring("Credenciais locais","Usuário de consulta",initialvalue=self.session_user,parent=self)
+        if not user: return False
+        password=simpledialog.askstring("Credenciais locais","Senha de consulta (somente nesta sessão)",show="*",parent=self)
+        if not password: return False
+        self.session_user=user
+        self.session_password=password
+        return True
+
     def test(self,all_units):
         if all_units:
-            with core.db() as c: units=c.execute("SELECT * FROM units ORDER BY name").fetchall()
-        else:
-            u=self.selected()
-            if not u: return
-            units=[u]
-        if not units: return
-        def work():
-            for i,u in enumerate(units,1):
-                try: self.events.put(("line",core.check_unit(u)))
-                except Exception as e: self.events.put(("line",f"{u['id']} | ERRO: {type(e).__name__}"))
-                self.events.put(("progress",i))
-        self.start(work,len(units))
-
-    def discover(self):
+            messagebox.showinfo("Monitor NOC","Nesta versão, selecione a unidade para consultar seus canais individualmente.")
+            return
         u=self.selected()
         if not u: return
-        with core.db() as c: rows=c.execute("SELECT * FROM nvrs WHERE unit=? ORDER BY id",(u["id"],)).fetchall()
+        with core.db() as c:
+            rows=c.execute("SELECT * FROM nvrs WHERE unit=? AND public_url<>'' ORDER BY id",(u["id"],)).fetchall()
         if not rows:
-            messagebox.showinfo("Descoberta","Cadastre o NVR primeiro."); return
-        options={f"{r['label']} | {route} | {r[key]}":(r,r[key]) for r in rows for route,key in [("VPN","private_url"),("DDNS","public_url")] if r[key]}
-        win=tk.Toplevel(self); win.title("Consultar inventário do NVR"); win.transient(self); win.grab_set()
-        ttk.Label(win,text="Escolha um endpoint autorizado:").pack(padx=15,pady=8)
-        choice=ttk.Combobox(win,values=list(options),state="readonly",width=75); choice.pack(padx=15); choice.current(0)
-        ttk.Label(win,text="Usuário de consulta").pack(pady=(10,0)); user=ttk.Entry(win,width=40); user.pack(); user.insert(0,self.session_user)
-        ttk.Label(win,text="Senha (somente em memória)").pack(pady=(10,0)); pwd=ttk.Entry(win,width=40,show="*"); pwd.pack(); pwd.insert(0,self.session_password)
-        allow_http=tk.BooleanVar(value=False)
-        ttk.Checkbutton(win,text="Permitir HTTP se HTTPS indisponível (rede confiável)",variable=allow_http).pack(pady=8)
-        def go():
-            n,url=options[choice.get()]; username=user.get(); password=pwd.get()
-            if not username or not password: return
-            http_ok=allow_http.get()
-            if http_ok and not messagebox.askyesno("HTTP","HTTP não protege o conteúdo da sessão. Continuar apenas em rede confiável?",parent=win): return
-            self.session_user=username
-            self.session_password=password
-            win.destroy()
-            def work():
+            messagebox.showinfo("Monitor NOC","Cadastre o DDNS e a porta do NVR."); return
+        if not self.session_user or not self.session_password:
+            if not self.configure_credentials(): return
+        if not messagebox.askyesno("Consulta DDNS","Consultar somente o NVR selecionado com as credenciais da sessão? HTTP sem TLS pode expor informações; autorize apenas em rede confiável."): return
+        username,password=self.session_user,self.session_password
+        def work():
+            for i,n in enumerate(rows,1):
+                lines=[f"===== {u['id']} - {u['name']} / {n['label']} ====="]
                 try:
-                    actual=discovery.resolve_protocol(url,http_ok)
-                    status,cams=discovery.discover(actual,u["model"],username,password)
-                    details=[]
-                    if status.startswith("INVENTARIO OBTIDO"):
-                        family=status.split(" | ",1)[1]
-                        try:
-                            states,note=discovery.query_status(actual,family,username,password)
-                            details=[note]+[f"CANAL {k} | {v}" for k,v in states.items()]
-                            if states:
-                                details.append(f"Total retornado: {len(states)} | Online: {sum(v=='ONLINE' for v in states.values())} | Offline: {sum(v=='OFFLINE' for v in states.values())} | Indeterminado: {sum(v=='INDETERMINADO' for v in states.values())}")
-                        except Exception as e:
-                            details=["STATUS INDISPONIVEL: "+type(e).__name__]
+                    url,states,notes=discovery.status_only(n["public_url"],u["model"],username,password,True)
+                    lines += [url]+notes
+                    if states:
+                        lines += [f"CANAL {k} | {v}" for k,v in states.items()]
+                        lines += ["===== RESUMO DOS CANAIS RETORNADOS =====",
+                            f"Total: {len(states)}",
+                            f"Online: {sum(v=='ONLINE' for v in states.values())}",
+                            f"Offline: {sum(v=='OFFLINE' for v in states.values())}",
+                            f"Indeterminados: {sum(v=='INDETERMINADO' for v in states.values())}"]
                     else:
-                        details=["STATUS INDETERMINADO: inventário não confirmado"]
-                    status=actual+"\n"+status+"\n"+"\n".join(details)
-                    if cams:
-                        with core.db() as c:
-                            for channel,name,ip in cams:
-                                c.execute("INSERT INTO cameras VALUES(?,?,?,?) ON CONFLICT(nvr,channel) DO UPDATE SET name=excluded.name,ip=excluded.ip",(n["id"],channel,name,ip))
-                    self.events.put(("line",f"===== {u['id']} / {n['label']} =====\n{status}\n"+ "\n".join(f"{name} | {ip} | {channel}" for channel,name,ip in cams)))
-                except Exception as e: self.events.put(("line","ERRO DE CONSULTA: "+type(e).__name__))
-                self.events.put(("progress",1))
-            self.start(work,1)
-        ttk.Button(win,text="Consultar somente leitura",command=go).pack(pady=15)
+                        lines.append("STATUS INDETERMINADO | Nenhum estado confirmado")
+                except Exception as e:
+                    lines.append("ERRO DE CONSULTA: "+type(e).__name__)
+                result="\n".join(lines)
+                from datetime import datetime
+                with core.db() as c:
+                    c.execute("INSERT INTO history VALUES (?,?,?)",(datetime.now().isoformat(timespec="seconds"),u["id"],result))
+                self.events.put(("line",result))
+                self.events.put(("progress",i))
+        self.start(work,len(rows))
 
     def history(self):
         u=self.selected()
