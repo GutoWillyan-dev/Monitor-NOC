@@ -1,37 +1,43 @@
-# Monitor NOC — v0.2
+# Monitor NOC — v0.7 | Teste seletivo de NVR (Ping + TCP 9090)
 
-Aplicação desktop Windows para inventário e diagnóstico de NVRs autorizados via VPN ou DDNS. Python 3.10+ / Tkinter / SQLite. Integrações experimentais Dahua, Intelbras (CGI compatível) e Hikvision (ISAPI).
+Nova interface desktop para Windows, em Python + Tkinter + SQLite, baseada na lógica do arquivo `Teste_Geral_NVRs_Avantia_9090.ps1`.
 
-## Iniciar com interface gráfica no Windows
+## Atualizar pelo Git
 
-Após clonar ou baixar o projeto, dê duplo clique em `Iniciar.bat`. O inicializador prepara o ambiente Python e abre a janela. Python 3.10+ precisa estar instalado. As verificações e relatórios são exibidos na própria aplicação. A descoberta de câmeras é individual; testes coletivos são de conectividade, sem autenticação em massa.
+1. Faça `git pull` na branch `main`.
+2. Execute `Iniciar.bat`.
+3. O inicializador extrai a versão atual do programa de `releases/MonitorNOC_0.7_app.zip` para `_runtime` e abre a interface.
 
-## Executar no VS Code (PowerShell)
-```powershell
-git clone https://github.com/GutoWillyan-dev/Monitor-NOC.git
-cd Monitor-NOC
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py
-```
+É necessário Python 3.10+ e Windows PowerShell. A interface usa somente bibliotecas padrão do Python. A base SQLite fica em `_runtime/data/` e permanece local no computador.
 
-1. Importe o CSV local fornecido (sigla, unidade, ddns, lan, modelo) ou o Markdown original.
-2. Selecione uma unidade, informe os endpoints exatos dos NVRs (IP privado e/ou DDNS, protocolo e porta). Uma faixa CIDR não identifica o IP de um NVR. Cadastre separadamente cada NVR; DDNS compartilhado exige portas/identidade distintas.
-3. Faça o teste de conectividade, individual ou de todas as unidades. Para consultar inventário pela API, selecione um NVR e informe a credencial de consulta na janela local. Confirme o endpoint correto. HTTPS com certificado válido é o padrão; HTTP exige autorização explícita e deve ser usado apenas em rede confiável.
-4. Consulte o inventário, teste o ping das câmeras da LAN cadastrada e exporte resultados TXT. O histórico e inventário permanecem no SQLite local.
+## Fluxo de uso
 
-## Segurança e limites
-- Não inclui credenciais, DDNS reais ou dados de clientes no Git. Dados em data/ e reports/ ignorados.
-- Senhas apenas em memória nesta versão, sem persistência. Não reutiliza automaticamente credenciais em vários equipamentos.
-- Consultas GET somente leitura, sem streams ou alterações de configuração; sem redirecionamentos, proxies ambientais ou tentativas repetidas de senha. O HTTP Digest é suportado; não envia Basic por HTTP.
-- Falha 401 após autenticação indica credencial rejeitada ou restrição de acesso; 403 indica acesso negado. APIs incompatíveis não são classificadas como senha incorreta.
-- DNS, TCP e ICMP não provam que um túnel VPN está ativo. Diagnóstico é indício, não confirmação. DDNS pode apontar para roteador NAT; endereço público não identifica necessariamente um NVR.
-- As câmeras PoE podem não ter rota direta. Ping sem resposta não comprova equipamento desligado. Não testa gravação ou vídeo.
-- Integrações dependem de firmware. Não houve validação nos NVRs reais. Não expor novas portas à internet.
+1. Clique em **Importar arquivo PS1** e selecione o script que contém o bloco `$unidades = @(...)`. A aplicação importa somente sigla, nome e IP da lista; não executa o conteúdo do arquivo importado.
+2. Selecione uma ou mais unidades na tabela (Ctrl/Shift para seleção múltipla), ou use **Selecionar todas**. Se houver uma busca ativa, a seleção em massa considera as unidades atualmente exibidas.
+3. Clique em **Testar selecionadas**. Somente as unidades selecionadas serão testadas.
+4. O teste padrão executa três pings (`ping.exe -n 3 -w 1000`) e verifica a porta TCP configurada (padrão 9090), independentemente do resultado do ping.
+5. Clique em **Exportar CSV** para salvar os resultados da última execução.
 
-## Referências técnicas
-- Hikvision ISAPI: https://github.com/aaron-lopes-eng/Hikvision-DVR-NVR-ISAPI
-- Dahua CGI: https://github.com/dannielperez/pydahua
+## Cadastrar uma unidade
 
-## Validação
-A execução gráfica e os testes em equipamentos reais ainda precisam ser validados no ambiente Windows do operador.
+Clique em **Adicionar unidade**, preencha sigla, nome, IP/hostname e porta. O programa gera o código PowerShell individual daquela unidade. É possível ajustar o código no editor e salvar. O script salvo passa a ser usado nos próximos testes daquela unidade.
+
+Para editar uma unidade existente, selecione exatamente uma linha e clique em **Editar código** (ou dê duplo clique na linha). O botão **Gerar código padrão** recria o modelo a partir dos campos preenchidos.
+
+## Saída dos scripts personalizados
+
+O código deve terminar retornando um objeto JSON com estas chaves: `Sigla`, `Unidade`, `IP_NVR`, `Ping`, `Respostas` e `Porta_9090`. O modelo gerado já respeita esse formato.
+
+**Segurança:** scripts personalizados são executados localmente com as permissões da conta Windows do operador. Revise o conteúdo antes de salvar/executar. A aplicação pede confirmação antes de executar unidades marcadas como código personalizado. Não cole senhas ou tokens no script.
+
+## Comportamento do teste
+
+- 3 tentativas ICMP, timeout de 1 segundo cada.
+- Teste TCP na porta configurada (9090 por padrão), mesmo quando o ping não responde.
+- Classificação do ping: ONLINE, INSTÁVEL, OFFLINE ou SEM IP.
+- Porta TCP: ACESSÍVEL, INACESSÍVEL ou INACESSÍVEL (TIMEOUT).
+- Exportação CSV da última execução.
+
+## Dados locais
+
+A base SQLite fica em `_runtime/data/`; não é enviada ao Git. A versão anterior permanece disponível por `Iniciar_Monitor_NOC_Anterior.bat`.

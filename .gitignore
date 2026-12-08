@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 data/
+_runtime/
 reports/
 *.db
 *.sqlite*
