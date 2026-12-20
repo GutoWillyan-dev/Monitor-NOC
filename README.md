@@ -1,4 +1,4 @@
-# Monitor NOC — v0.9 | Teste seletivo de NVR (ICMP + TCP + verificação do NVR)
+# Monitor NOC — v0.9.2 | Teste seletivo de NVR (ICMP + TCP + verificação do NVR)
 
 Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comunicação com os NVRs das unidades e diagnosticar problemas de rota/VPN.
 
@@ -6,17 +6,23 @@ Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comu
 
 1. Faça `git pull` na branch `main`.
 2. Execute `Iniciar.bat`.
-3. O inicializador recria `releases/MonitorNOC_0.9_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Assim, não reutiliza um ZIP antigo após uma atualização do código.
+3. O inicializador recria `releases/MonitorNOC_0.9.2_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Assim, não reutiliza um ZIP antigo após uma atualização do código.
 
 É necessário Python 3.10+ e Windows PowerShell. A interface usa somente bibliotecas padrão do Python. A base SQLite fica em `_runtime/data/` e permanece local no computador. Os cadastros da v0.7/v0.8/v0.8.1 são preservados e a tabela de histórico recebe as novas colunas por migração automática.
 
-## O que mudou na v0.9
+## O que mudou na v0.9.2
+
+- **Correção de inicialização:** corrigida uma quebra de linha que havia unido `tag = "ok"` e `else:` no código publicado, causando `SyntaxError` e impedindo a abertura da interface.
+- **Validação antes do pacote:** `build_release.py` compila o código antes de gerar o ZIP e informa arquivo/linha quando encontra sintaxe inválida.
+- **Validação após extração:** `Iniciar.bat` compila o arquivo extraído antes de abrir a interface, evitando falha silenciosa por pacote inválido.
+
+## Recursos de diagnóstico da v0.9
 
 - **Verificar NVR:** em vez de só ver se a porta abre, pergunta ao equipamento quem ele é. Sem login, um NVR Dahua/Intelbras responde com `Digest realm="Login to <serial>"` e um Hikvision com o servidor/realm próprio. Assim o programa diferencia **o NVR** de **um firewall, proxy ou roteador** que esteja atendendo a porta no lugar dele.
-- **Vídeo (RTSP 554):** envia um `OPTIONS` RTSP sem login. Se o NVR responder, o serviço de vídeo é alcançável a partir deste computador.
+- **Vídeo (RTSP 554):** envia um `OPTIONS` RTSP sem login. Se o NVR responder, o serviço RTSP respondeu ao OPTIONS a partir deste computador; isso não confirma autenticação, abertura de stream nem chegada de quadros de vídeo.
 - **Porta do monitoramento (9090):** é sempre testada e destacada, porque é a porta que o sistema de monitoramento usa. Mesmo que a unidade esteja cadastrada com outra porta.
 - **Detecção de interceptação:** testa as portas num IP que não existe (`203.0.113.1`, reservado para documentação). Se a rede "abrir" a conexão, aquela porta é atendida por um equipamento no caminho. Nesse caso o **Testar selecionadas** deixa de mostrar `ONLINE` e o **Diagnosticar portas** marca a porta como interceptada.
-- **Login opcional:** o operador pode informar usuário e senha do NVR para confirmar que o login funciona (Digest/Basic) e ler o modelo do equipamento. Os dados ficam só na memória durante a verificação e **não são gravados**.
+- **Login opcional:** o operador pode informar usuário e senha do NVR para confirmar que o login Digest funciona; autenticação Basic não é enviada por HTTP e ler o modelo do equipamento. Os dados ficam só na memória durante a verificação e **não são gravados**.
 - Nova coluna **Verificação do NVR** na tabela, histórico próprio no SQLite (`nvr_checks`) e colunas extras no CSV.
 
 ## O que mudou na v0.8.1
@@ -105,3 +111,11 @@ Scripts personalizados são executados localmente com as permissões da conta Wi
 ## Dados locais
 
 A base SQLite fica em `_runtime/data/` e não é enviada ao Git. Nenhum usuário, senha ou token é armazenado no repositório.
+
+## Desenvolvimento e testes
+
+- Código-fonte da interface: `src/connectivity_gui.py`.
+- Testes automatizados: `python -m unittest discover -s tests -v`.
+- Gerar pacote manualmente: `python build_release.py`.
+- O `Iniciar.bat` valida a sintaxe, gera o pacote, extrai em `_runtime` e valida novamente antes de abrir a interface.
+- A aplicação ainda não executa testes dentro do servidor central de monitoramento nem confirma a recepção de quadros de vídeo por RTSP.
