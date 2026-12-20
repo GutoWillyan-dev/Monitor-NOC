@@ -12,6 +12,7 @@ import queue
 import re
 import shutil
 import socket
+import sys
 import sqlite3
 import subprocess
 import tempfile
@@ -55,9 +56,17 @@ RTSP_PORT = 554
 INTERCEPTION_TEST_HOST = "203.0.113.1"
 MAX_TEST_WORKERS = 4
 
-BASE = Path(__file__).resolve().parent
-DATA_DIR = BASE / "data"
-DATA_DIR.mkdir(exist_ok=True)
+# No executável PyInstaller, o banco precisa ficar fora da pasta temporária
+# de extração (_MEIPASS), para preservar unidades e histórico entre execuções.
+if getattr(sys, "frozen", False):
+    APP_DATA_ROOT = Path(
+        os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+    )
+    DATA_DIR = APP_DATA_ROOT / "MonitorNOC" / "data"
+else:
+    DATA_DIR = Path(__file__).resolve().parent / "data"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "monitor_noc.sqlite3"
 
 

@@ -1,4 +1,4 @@
-name: Testes do Monitor NOC
+name: Testes e executavel Windows
 
 on:
   push:
@@ -10,7 +10,7 @@ jobs:
   unit-tests:
     runs-on: windows-latest
     steps:
-      - name: Baixar código
+      - name: Baixar codigo
         uses: actions/checkout@v4
       - name: Preparar Python
         uses: actions/setup-python@v5
@@ -18,3 +18,26 @@ jobs:
           python-version: "3.11"
       - name: Executar testes automatizados
         run: python -m unittest discover -s tests -v
+
+  build-exe:
+    needs: unit-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar PyInstaller
+        run: python -m pip install --upgrade pyinstaller
+      - name: Gerar executavel Windows
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name MonitorNOC src/connectivity_gui.py
+      - name: Publicar executavel para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonitorNOC-0.9.4-Windows
+          path: dist/MonitorNOC.exe
+          if-no-files-found: error
+          retention-days: 30
