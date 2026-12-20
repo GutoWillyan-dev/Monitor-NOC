@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "0.9.1"
+APP_VERSION = "0.9.2"
 APP_NAME = f"Monitor NOC {APP_VERSION} | Ping + TCP + Verificação de NVR"
 
 # Tempos de espera maiores para links via VPN (4G/satélite podem passar de 1 s).
@@ -997,7 +997,8 @@ class App(tk.Tk):
             elif any(v in line.upper() for v in ("INSTAVEL", "SEM IP", "SEM RESPOSTA", "NAO TESTADA", "TIMEOUT", "RECUSADA", "SUGESTAO", "INDICIO", "ATENÇÃO")):
                 tag = "warn"
             elif any(v in line.upper() for v in ("ONLINE", "ACESSIVEL", "ABERTA", "OK:")):
-                tag = "ok"            else:
+                tag = "ok"
+            else:
                 tag = ""
             self.output.insert("end", line + "\n", tag)
         self.output.see("end")
