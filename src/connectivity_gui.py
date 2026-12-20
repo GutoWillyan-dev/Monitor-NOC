@@ -24,26 +24,26 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "0.9.2"
+APP_VERSION = "0.9.3"
 APP_NAME = f"Monitor NOC {APP_VERSION} | Ping + TCP + Verificação de NVR"
 
 # Tempos de espera maiores para links via VPN (4G/satélite podem passar de 1 s).
 PING_TIMEOUT_MS = 2000
 TCP_TIMEOUT_MS = 5000
 
-# Portas mais comuns de NVR/DVR. Via VPN o NVR costuma responder na porta
-# nativa (80, 37777, 8000...), e não na porta redirecionada do DDNS (9090).
+# A porta 9090 é prioritária: neste ambiente ela também publica a interface web
+# do NVR. As portas nativas 80/443 e os serviços RTSP/SDK são complementares.
 COMMON_NVR_PORTS = (
-    (80, "HTTP"),
-    (443, "HTTPS"),
+    (9090, "HTTP/monitoramento (prioritária)"),
+    (80, "HTTP nativa"),
+    (443, "HTTPS nativa"),
     (554, "RTSP"),
     (8000, "Hikvision SDK"),
     (8080, "HTTP alternativo"),
-    (9090, "Porta DDNS atual"),
     (34567, "XMEye/Xiongmai"),
     (37777, "Intelbras/Dahua"),
 )
-DIAG_TCP_TIMEOUT_S = 3.0
+DIAG_TCP_TIMEOUT_S = 5.0
 
 # Porta do NVR cadastrada no cliente de monitoramento (não é a porta do servidor central).
 VMS_PORT = 9090
@@ -590,14 +590,16 @@ def verify_nvr(host, unit_port, vms_port=VMS_PORT, credentials=None):
             http_ports.append(p)
     tcp_ports = http_ports + [p for p in (37777, 8000) if p not in http_ports]
     intercepted = interception_check()
-    with ThreadPoolExecutor(max_workers=len(tcp_ports) + 1) as pool:
+    # Testa TCP e HTTP separadamente. O navegador pode conseguir abrir a
+    # interface em 9090 mesmo quando uma sondagem TCP isolada falha/expira;
+    # por isso, NÃO condicionamos a tentativa HTTP ao resultado do TCP.
+    with ThreadPoolExecutor(max_workers=len(tcp_ports) + len(http_ports) + 1) as pool:
         tcp_future = {p: pool.submit(tcp_port_open, host, p) for p in tcp_ports}
+        http_future = {p: pool.submit(probe_http_port, host, p) for p in http_ports}
         rtsp_future = pool.submit(rtsp_probe, host)
         tcp = {p: f.result() for p, f in tcp_future.items()}
-        rtsp_status, rtsp_detail = rtsp_future.result()
-        open_http = [p for p in http_ports if tcp[p] == "ABERTA"]
-        http_future = {p: pool.submit(probe_http_port, host, p) for p in open_http}
         http = {p: f.result()[:2] for p, f in http_future.items()}
+        rtsp_status, rtsp_detail = rtsp_future.result()
 
     kinds = {p: http[p][0] for p in http}
     lines = [f"  ROTA/ORIGEM: {route_source_ip(host)}"]
@@ -613,15 +615,21 @@ def verify_nvr(host, unit_port, vms_port=VMS_PORT, credentials=None):
             kind, detail = http[p]
             if kind in BRAND_LABEL:
                 nvr_ports[p] = kind
-                lines.append(f"  {label:<22} ABERTA — {BRAND_LABEL[kind]} CONFIRMADO ({detail})")
+                if status == "ABERTA":
+                    lines.append(f"  {label:<22} ABERTA — {BRAND_LABEL[kind]} CONFIRMADO ({detail})")
+                else:
+                    lines.append(f"  {label:<22} HTTP RESPONDE — {BRAND_LABEL[kind]} CONFIRMADO "
+                                 f"(TCP separado informou {status}; {detail})")
             elif kind == "PROXY":
-                lines.append(f"  {label:<22} ABERTA — QUEM RESPONDE É UM PROXY/FIREWALL, NÃO O NVR ({detail})")
+                lines.append(f"  {label:<22} HTTP RESPONDE — QUEM RESPONDE É UM PROXY/FIREWALL, NÃO O NVR "
+                             f"(TCP: {status}; {detail})")
             elif kind == "ROTEADOR":
-                lines.append(f"  {label:<22} ABERTA — QUEM RESPONDE É UM ROTEADOR, NÃO O NVR ({detail})")
+                lines.append(f"  {label:<22} HTTP RESPONDE — QUEM RESPONDE É UM ROTEADOR, NÃO O NVR "
+                             f"(TCP: {status}; {detail})")
             elif kind == "SEM_HTTP":
-                lines.append(f"  {label:<22} ABERTA, MAS SEM RESPOSTA DE NVR ({detail})")
+                lines.append(f"  {label:<22} {status} — SEM RESPOSTA HTTP DE NVR ({detail})")
             else:
-                lines.append(f"  {label:<22} ABERTA — HTTP NÃO IDENTIFICADO ({detail})")
+                lines.append(f"  {label:<22} HTTP {status} — RESPOSTA NÃO IDENTIFICADA ({detail})")
         else:
             lines.append(f"  {label:<22} {status}")
     rtsp_label = f"{RTSP_PORT:>5} (serviço RTSP)"
@@ -1222,8 +1230,10 @@ class App(tk.Tk):
         credentials = self._ask_credentials()
         self.set_busy(True, len(rows))
         self.append("", True)
-        self.append(f"Verificação de NVR — identifica o equipamento pela resposta HTTP (sem login), testa se o serviço RTSP ({RTSP_PORT}) responde a OPTIONS "
-                    f"e verifica a porta do NVR cadastrada no cliente ({VMS_PORT}). OPTIONS não confirma a recepção de vídeo." + (" Login Digest: SIM." if credentials else " Login: não testado.") + "\n")
+        self.append(f"Verificação de NVR — testa HTTP primeiro na porta prioritária {VMS_PORT} (interface web/monitoramento), "
+                    f"depois na porta cadastrada e nas portas 80/443. O teste HTTP é executado mesmo se a sondagem TCP falhar. "
+                    f"Também verifica RTSP ({RTSP_PORT}) com OPTIONS; isso não confirma a recepção de vídeo."
+                    + (" Login Digest: SIM (na porta do NVR identificada)." if credentials else " Login: não testado.") + "\n")
         self.status.set(f"Verificando {len(rows)} NVR(s)...")
 
         def check(row):

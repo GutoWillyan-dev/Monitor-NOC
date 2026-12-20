@@ -299,6 +299,27 @@ class NvrSecurityAndVerdictTests(unittest.TestCase):
         self.assertEqual(result["video"], "RTSP RESPONDE — STREAM NÃO VALIDADO")
         self.assertTrue(any("NÃO VALIDA STREAM" in line.upper() or "STREAM NÃO VALIDADO" in line.upper() for line in result["lines"]))
 
+    def test_http_9090_e_testado_mesmo_quando_tcp_nao_responde(self):
+        def fake_tcp(_host, port, timeout=g.DIAG_TCP_TIMEOUT_S):
+            return "SEM RESPOSTA" if port == 9090 else "RECUSADA"
+
+        def fake_http(_host, port, tls=None):
+            if port == 9090:
+                return ("NVR_DAHUA", "realm: Login to SERIAL-TESTE")
+            return ("SEM_HTTP", "sem resposta")
+
+        with patch.object(g, "tcp_port_open", side_effect=fake_tcp), \
+             patch.object(g, "probe_http_port", side_effect=fake_http) as http_mock, \
+             patch.object(g, "rtsp_probe", return_value=("SEM RESPOSTA", "")), \
+             patch.object(g, "interception_check", return_value=set()), \
+             patch.object(g, "route_source_ip", return_value="10.0.0.10"):
+            result = g.verify_nvr("10.0.0.20", 80)
+
+        http_mock.assert_any_call("10.0.0.20", 9090)
+        self.assertIn(9090, result["nvr_ports"])
+        self.assertEqual(result["verdict"], "NVR CONFIRMADO NA PORTA DO MONITORAMENTO (9090)")
+        self.assertTrue(any("9090" in line and "HTTP RESPONDE" in line for line in result["lines"]))
+
 
 
 if __name__ == "__main__":
