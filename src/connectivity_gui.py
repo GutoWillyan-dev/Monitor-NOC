@@ -382,6 +382,7 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
     tls = (port == 443) if tls is None else tls
     info = {"port": port, "path": path, "status": None, "server": "", "realm": "", "auth": "",
             "location": "", "title": "", "body": "", "headers": "", "error": ""}
+    stage = "conectar/enviar"
     try:
         if tls:
             ctx = ssl.create_default_context()
@@ -391,6 +392,7 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.request("GET", path, headers={"User-Agent": "MonitorNOC", "Accept": "*/*", "Connection": "close"})
+        stage = "aguardar cabeçalhos"
         resp = conn.getresponse()
 
         # Capture os cabeçalhos ANTES de ler o corpo. Alguns firmwares Dahua
@@ -409,6 +411,7 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
         # o NVR. Para as demais respostas, read1() não espera preencher 8192 B.
         body = b""
         if resp.status != 401:
+            stage = "ler corpo"
             try:
                 reader = getattr(resp, "read1", None)
                 body = reader(8192) if reader else resp.read(8192)
@@ -419,7 +422,11 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
         info["body"] = body.decode("utf-8", "replace")
         conn.close()
     except (socket.timeout, TimeoutError):
-        info["error"] = "CONECTOU, MAS NÃO RESPONDEU HTTP"
+        info["error"] = {
+            "conectar/enviar": "TIMEOUT AO CONECTAR/ENVIAR REQUISIÇÃO HTTP",
+            "aguardar cabeçalhos": "TCP/ENVIO INICIADO, MAS SEM CABEÇALHOS HTTP",
+            "ler corpo": "CABEÇALHOS HTTP RECEBIDOS; CORPO PARCIAL/TIMEOUT",
+        }.get(stage, "TIMEOUT HTTP")
     except ConnectionRefusedError:
         info["error"] = "RECUSADA"
     except ConnectionResetError:

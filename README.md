@@ -15,6 +15,7 @@ Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comu
 - **Leitura HTTP não bloqueante:** captura status e cabeçalhos antes de ler o HTML e usa `read1()` para obter apenas os bytes já disponíveis.
 - **Digest Dahua:** o challenge `WWW-Authenticate: Digest` é processado sem aguardar o corpo da resposta 401.
 - **Timeout do corpo não apaga a identificação:** se o NVR já respondeu aos cabeçalhos, o Monitor NOC mantém essa evidência mesmo que o HTML demore ou não termine de chegar.
+- **Diagnóstico por fase:** diferencia timeout ao conectar/enviar, timeout aguardando cabeçalhos HTTP e timeout lendo o corpo. Assim, o relatório não afirma que conectou quando isso ainda não foi comprovado.
 - **Login na porta correta:** quando o NVR é identificado em 9090, a validação Digest usa essa mesma porta.
 - **Teste de regressão:** simula um Dahua que envia o cabeçalho Digest e deixa o corpo HTTP pendente.
 - **Validação antes do pacote:** `build_release.py` compila o código antes de gerar o ZIP.

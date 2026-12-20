@@ -219,6 +219,23 @@ class NvrIdentificationTests(unittest.TestCase):
         kind, _ = g.identify_http([_probe(error="CONECTOU, MAS NÃO RESPONDEU HTTP")])
         self.assertEqual(kind, "SEM_HTTP")
 
+    def test_timeout_antes_dos_cabecalhos_e_diagnosticado_separadamente(self):
+        class FakeConnection:
+            def __init__(self, *args, **kwargs):
+                pass
+            def request(self, *args, **kwargs):
+                pass
+            def getresponse(self):
+                raise socket.timeout("sem cabeçalhos")
+            def close(self):
+                pass
+
+        with patch.object(g.http.client, "HTTPConnection", FakeConnection):
+            info = g.http_probe("10.0.0.20", 9090, tls=False)
+
+        self.assertIsNone(info["status"])
+        self.assertEqual(info["error"], "TCP/ENVIO INICIADO, MAS SEM CABEÇALHOS HTTP")
+
     def test_cabecalho_digest_e_preservado_se_corpo_expira(self):
         class FakeResponse:
             status = 401
