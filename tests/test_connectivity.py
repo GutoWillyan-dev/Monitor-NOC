@@ -83,6 +83,19 @@ class ImportMigrationTests(unittest.TestCase):
                     rows = conn.execute("SELECT sigla FROM connectivity_units ORDER BY sigla").fetchall()
                 self.assertEqual((inserted, updated, removed), (2, 0, 1))
                 self.assertEqual([row[0] for row in rows], [u[0] for u in units])
+
+                # Um cadastro antigo com script personalizado nunca é apagado automaticamente.
+                with g.db() as conn:
+                    conn.execute("""INSERT INTO connectivity_units
+                        (sigla,name,ip,port,script,custom_script,created_at,updated_at)
+                        VALUES(?,?,?,?,?,?,?,?)""",
+                        ("-", "Cadastro personalizado", "", 9090, "Write-Output 'custom'", 1, now, now))
+                inserted, updated, removed = g.import_units_to_db(units)
+                with g.db() as conn:
+                    preserved = conn.execute("SELECT custom_script FROM connectivity_units WHERE sigla='-'").fetchone()
+                self.assertEqual(removed, 0)
+                self.assertIsNotNone(preserved)
+                self.assertEqual(preserved[0], 1)
             finally:
                 g.DB_PATH = original_db
 
