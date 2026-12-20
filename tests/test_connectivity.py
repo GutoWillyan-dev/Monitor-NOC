@@ -219,6 +219,41 @@ class NvrIdentificationTests(unittest.TestCase):
         kind, _ = g.identify_http([_probe(error="CONECTOU, MAS NÃO RESPONDEU HTTP")])
         self.assertEqual(kind, "SEM_HTTP")
 
+    def test_cabecalho_digest_e_preservado_se_corpo_expira(self):
+        class FakeResponse:
+            status = 401
+            def getheader(self, name, default=""):
+                return {
+                    "WWW-Authenticate": 'Digest realm="Login to SERIAL-DHUA-01", qop="auth", nonce="abc"',
+                    "Server": "Dahua",
+                    "Location": "",
+                }.get(name, default)
+            def getheaders(self):
+                return [("WWW-Authenticate", 'Digest realm="Login to SERIAL-DHUA-01", qop="auth", nonce="abc"'),
+                        ("Server", "Dahua")]
+            def read1(self, amount):
+                raise socket.timeout("firmware manteve o corpo aberto")
+            def read(self, amount):
+                raise AssertionError("read() bloqueante não deve ser usado")
+
+        class FakeConnection:
+            def __init__(self, *args, **kwargs):
+                self.response = FakeResponse()
+            def request(self, *args, **kwargs):
+                pass
+            def getresponse(self):
+                return self.response
+            def close(self):
+                pass
+
+        with patch.object(g.http.client, "HTTPConnection", FakeConnection):
+            info = g.http_probe("10.0.0.20", 9090, tls=False)
+
+        kind, detail = g.identify_http([info])
+        self.assertEqual(info["status"], 401)
+        self.assertEqual(kind, "NVR_DAHUA")
+        self.assertIn("SERIAL-DHUA-01", detail)
+
 
 class NvrNetworkTests(unittest.TestCase):
     @classmethod

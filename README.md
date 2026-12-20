@@ -1,4 +1,4 @@
-# Monitor NOC — v0.9.3 | Teste seletivo de NVR (ICMP + TCP + verificação do NVR)
+# Monitor NOC — v0.9.4 | Teste seletivo de NVR (ICMP + TCP + verificação do NVR)
 
 Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comunicação com os NVRs das unidades e diagnosticar problemas de rota/VPN.
 
@@ -6,19 +6,19 @@ Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comu
 
 1. Faça `git pull` na branch `main`.
 2. Execute `Iniciar.bat`.
-3. O inicializador recria `releases/MonitorNOC_0.9.3_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Assim, não reutiliza um ZIP antigo após uma atualização do código.
+3. O inicializador recria `releases/MonitorNOC_0.9.4_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Assim, não reutiliza um ZIP antigo após uma atualização do código.
 
 É necessário Python 3.10+ e Windows PowerShell. A interface usa somente bibliotecas padrão do Python. A base SQLite fica em `_runtime/data/` e permanece local no computador. Os cadastros da v0.7/v0.8/v0.8.1 são preservados e a tabela de histórico recebe as novas colunas por migração automática.
 
-## O que mudou na v0.9.3
+## O que mudou na v0.9.4
 
-- **Porta 9090 prioritária:** a verificação HTTP começa pela porta 9090, usada neste ambiente para abrir a interface web Dahua e pelo cliente de monitoramento.
-- **Testes independentes:** a aplicação tenta HTTP em 9090 mesmo quando a sondagem TCP isolada retorna timeout/sem resposta. Isso evita descartar uma interface web que abre no navegador.
-- **Login na porta correta:** quando o NVR é identificado em 9090, a validação Digest usa essa mesma porta, sem trocar automaticamente para 80/443.
-- **Portas 80/443 complementares:** continuam sendo examinadas para diagnóstico, mas uma resposta nelas não substitui a confirmação na porta 9090.
-- **Teste de regressão:** incluído cenário em que TCP informa timeout, mas a resposta HTTP em 9090 identifica o Dahua.
-- **Validação antes do pacote:** `build_release.py` compila o código antes de gerar o ZIP e informa arquivo/linha quando encontra sintaxe inválida.
-- **Validação após extração:** `Iniciar.bat` compila o arquivo extraído antes de abrir a interface, evitando falha silenciosa por pacote inválido.
+- **Leitura HTTP não bloqueante:** captura status e cabeçalhos antes de ler o HTML e usa `read1()` para obter apenas os bytes já disponíveis.
+- **Digest Dahua:** o challenge `WWW-Authenticate: Digest` é processado sem aguardar o corpo da resposta 401.
+- **Timeout do corpo não apaga a identificação:** se o NVR já respondeu aos cabeçalhos, o Monitor NOC mantém essa evidência mesmo que o HTML demore ou não termine de chegar.
+- **Login na porta correta:** quando o NVR é identificado em 9090, a validação Digest usa essa mesma porta.
+- **Teste de regressão:** simula um Dahua que envia o cabeçalho Digest e deixa o corpo HTTP pendente.
+- **Validação antes do pacote:** `build_release.py` compila o código antes de gerar o ZIP.
+- **Validação após extração:** `Iniciar.bat` compila o arquivo extraído antes de abrir a interface.
 
 ## Recursos de diagnóstico da v0.9
 

@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.9.4"
 APP_NAME = f"Monitor NOC {APP_VERSION} | Ping + TCP + Verificação de NVR"
 
 # Tempos de espera maiores para links via VPN (4G/satélite podem passar de 1 s).
@@ -392,8 +392,10 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.request("GET", path, headers={"User-Agent": "MonitorNOC", "Accept": "*/*", "Connection": "close"})
         resp = conn.getresponse()
-        body = resp.read(8192)
-        conn.close()
+
+        # Capture os cabeçalhos ANTES de ler o corpo. Alguns firmwares Dahua
+        # enviam o challenge Digest e mantêm a conexão aberta ou entregam o HTML
+        # lentamente. HTTPResponse.read(n) pode aguardar n bytes/EOF e expirar.
         info["status"] = resp.status
         info["server"] = resp.getheader("Server", "") or ""
         auth = resp.getheader("WWW-Authenticate", "") or ""
@@ -401,10 +403,21 @@ def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
         m = _REALM_RE.search(auth)
         info["realm"] = m.group(1) if m else ""
         info["location"] = resp.getheader("Location", "") or ""
+        info["headers"] = "\n".join(f"{k}: {v}" for k, v in resp.getheaders())
+
+        # Em 401, o challenge Digest nos cabeçalhos já basta para identificar
+        # o NVR. Para as demais respostas, read1() não espera preencher 8192 B.
+        body = b""
+        if resp.status != 401:
+            try:
+                reader = getattr(resp, "read1", None)
+                body = reader(8192) if reader else resp.read(8192)
+            except (socket.timeout, TimeoutError):
+                info["error"] = "CABEÇALHOS HTTP RECEBIDOS; CORPO PARCIAL/TIMEOUT"
         t = _TITLE_RE.search(body)
         info["title"] = re.sub(r"\s+", " ", t.group(1).decode("utf-8", "replace")).strip()[:80] if t else ""
         info["body"] = body.decode("utf-8", "replace")
-        info["headers"] = "\n".join(f"{k}: {v}" for k, v in resp.getheaders())
+        conn.close()
     except (socket.timeout, TimeoutError):
         info["error"] = "CONECTOU, MAS NÃO RESPONDEU HTTP"
     except ConnectionRefusedError:
@@ -551,10 +564,20 @@ def nvr_login_check(host, port, user, password, brand="NVR_DAHUA", tls=None, tim
             headers["Authorization"] = auth_header
         conn.request("GET", uri, headers=headers)
         resp = conn.getresponse()
-        body = resp.read(4096).decode("utf-8", "replace")
+        status = resp.status
         challenge = resp.getheader("WWW-Authenticate", "") or ""
+        # O challenge Digest vem no cabeçalho 401. Não leia seu corpo, que em
+        # alguns firmwares permanece aberto e pode atrasar a autenticação.
+        body = ""
+        if status == 200:
+            try:
+                reader = getattr(resp, "read1", None)
+                raw = reader(4096) if reader else resp.read(4096)
+                body = raw.decode("utf-8", "replace")
+            except (socket.timeout, TimeoutError):
+                body = ""  # HTTP 200 confirma o login; o corpo só identifica o modelo.
         conn.close()
-        return resp.status, body, challenge
+        return status, body, challenge
 
     try:
         status, body, challenge = request()
