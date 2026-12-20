@@ -1,81 +1,101 @@
-# Monitor NOC — v0.8.1 | Teste seletivo de NVR (ICMP + TCP)
+# Monitor NOC — v0.9.1 | Diagnóstico de conectividade e identificação de NVR
 
-Interface desktop para Windows, em Python + Tkinter + SQLite, para testar a comunicação com os NVRs das unidades e diagnosticar problemas de rota/VPN.
+Aplicação desktop para Windows, em Python + Tkinter + SQLite, para testar a comunicação com os NVRs das unidades e ajudar a separar problemas de rota/VPN, portas, serviços HTTP e RTSP.
 
 ## Atualizar pelo Git
 
-1. Faça `git pull` na branch `main`.
-2. Execute `Iniciar.bat`.
-3. O inicializador recria `releases/MonitorNOC_0.8.1_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Assim, não reutiliza um ZIP antigo após uma atualização do código.
+1. Abra a pasta do projeto no VS Code.
+2. Execute `git pull origin main`.
+3. Execute `Iniciar.bat`.
 
-É necessário Python 3.10+ e Windows PowerShell. A interface usa somente bibliotecas padrão do Python. A base SQLite fica em `_runtime/data/` e permanece local no computador. Os cadastros da v0.7/v0.8 são preservados e a tabela de histórico recebe as novas colunas por migração automática.
+O inicializador recria `releases/MonitorNOC_0.9.1_app.zip` a partir de `src/connectivity_gui.py`, extrai o pacote para `_runtime` e abre a interface. Isso evita iniciar um ZIP antigo após atualizar o código.
 
-## O que mudou na v0.8.1
+Requisitos: Windows 10/11, Python 3.10+ com Tkinter e Windows PowerShell. A interface v0.9.1 usa apenas bibliotecas padrão do Python. A base SQLite fica em `_runtime/data/` e permanece local no computador.
 
-- A importação não perde unidades com sigla vazia ou `-`: cria uma sigla interna estável derivada do nome. Isso evita que uma unidade sobrescreva outra no SQLite.
-- Falha de ping não é mais apresentada como prova de que o NVR está offline. O estado passa a ser `SEM RESPOSTA` (ICMP).
-- A situação geral considera o resultado TCP: uma porta acessível confirma comunicação mesmo que o ping esteja bloqueado.
-- O programa registra o IP de origem que o Windows escolheu para a rota até o destino. Isso ajuda a identificar qual interface/VPN está sendo usada, mas não comprova por si só que o firewall permite o tráfego.
-- Os testes selecionados são executados com até quatro processos simultâneos, mantendo gravações no histórico serializadas.
-- A tabela e o CSV exibem a situação consolidada e o IP de origem.
+## O que mudou na v0.9.1
+
+- **RTSP descrito corretamente:** uma resposta ao método `OPTIONS` agora aparece como `RTSP RESPONDE — STREAM NÃO VALIDADO`. Isso confirma que o serviço RTSP respondeu, mas não afirma que o NVR abriu um stream ou entregou quadros de vídeo.
+- **Segurança de credenciais:** o teste de login não envia autenticação HTTP Basic, pois Base64 não protege a senha. O login Digest continua disponível. Quando a porta é HTTPS, o certificado é validado antes de enviar credenciais; certificados inválidos não são aceitos no teste de login.
+- **Interceptação tratada como suspeita:** a verificação contra um IP reservado passou a ser apresentada como indício de proxy/NAT/interceptação, e não como prova definitiva.
+- **Diagnóstico mais rápido:** o teste de portas de várias unidades selecionadas agora usa até quatro unidades em paralelo.
+- **Mensagens mais precisas:** porta TCP aberta não é descrita como prova de que o NVR respondeu. A identidade do equipamento é verificada separadamente por respostas HTTP características.
+- **Cache de interceptação protegido contra consultas simultâneas.**
+
+## O que mudou na v0.9
+
+- **Identificação do NVR:** examina respostas HTTP para distinguir Dahua/Intelbras, Hikvision, proxy/firewall, roteador e serviço HTTP não identificado.
+- **Porta do monitoramento:** testa sempre a porta 9090, além da porta cadastrada para a unidade e das portas HTTP 80/443.
+- **Serviço RTSP:** envia `OPTIONS` para a porta 554 sem credenciais e registra se o serviço respondeu.
+- **Login opcional:** o operador pode informar usuário e senha do NVR para validar autenticação Digest. As credenciais ficam somente em memória durante a verificação e não são gravadas no SQLite, CSV ou código.
+- **Detecção de possível interceptação:** compara as portas com um IP reservado para documentação, para procurar indícios de que um equipamento no caminho esteja atendendo a conexão.
+- Nova coluna **Verificação do NVR**, histórico próprio no SQLite (`nvr_checks`) e campos adicionais no CSV.
+
+## O que foi preservado da v0.8.1
+
+- Importação do bloco `$unidades = @(...)` sem executar o arquivo PS1.
+- Siglas internas estáveis para unidades sem sigla, evitando que uma unidade substitua outra no SQLite.
+- Ping sem resposta não é tratado como prova de que o NVR está desligado.
+- Teste TCP independente do ping.
+- Registro do IP de origem escolhido pelo Windows para a rota até o destino.
+- Testes selecionados com até quatro unidades em paralelo.
+- Preservação dos scripts personalizados durante a importação.
 
 ## Fluxo de uso
 
-1. Clique em **Importar arquivo PS1** e selecione o script que contém o bloco `$unidades = @(...)`. São lidos somente sigla, nome e IP; o conteúdo do PS1 não é executado.
+1. Clique em **Importar arquivo PS1** e selecione o script que contém `$unidades = @(...)`. O Monitor NOC lê apenas sigla, nome e IP; não executa o conteúdo do PS1 importado.
 2. Selecione uma ou mais unidades (Ctrl/Shift) ou use **Selecionar todas**.
-3. Clique em **Testar selecionadas**. O programa realiza três pings e testa a porta cadastrada, mesmo se o ping não responder.
-4. Se a porta cadastrada não responder, use **Diagnosticar portas** para verificar portas comuns de NVR pela rede/VPN.
-5. Se o diagnóstico identificar outra porta aberta, selecione as unidades e use **Definir porta**.
-6. Clique em **Exportar CSV** para salvar os resultados da última execução.
+3. Clique em **Testar selecionadas** para executar ICMP e TCP na porta cadastrada.
+4. Use **Diagnosticar portas** para procurar portas comuns e identificar possíveis interceptações.
+5. Use **Verificar NVR** para identificar o serviço HTTP do equipamento, testar a porta 9090, verificar a porta cadastrada e consultar se o serviço RTSP responde.
+6. Informe as credenciais somente se desejar validar o login Digest. O teste não envia autenticação Basic.
+7. Clique em **Exportar CSV** para salvar os resultados.
 
 ## Como interpretar os resultados
 
-| Situação | Significado |
+| Resultado | Significado |
 |---|---|
-| `ONLINE — TCP ACESSÍVEL` | O NVR aceitou uma conexão TCP na porta cadastrada. |
-| `HOST RESPONDE — TCP NÃO ACESSÍVEL` | O ping respondeu, mas a porta cadastrada não aceitou conexão. |
-| `HOST ALCANÇÁVEL — PORTA RECUSADA` | O destino respondeu, mas recusou a porta testada. |
-| `SEM RESPOSTA — VERIFICAR ROTA/VPN/FIREWALL` | Ping e TCP não deram confirmação. Não é prova de que o NVR esteja desligado. |
-| `SEM ROTA — VERIFICAR VPN/ROTEAMENTO` | O Windows não conseguiu selecionar uma rota utilizável para o endereço. |
+| `ONLINE — TCP ACESSÍVEL` | O destino aceitou TCP na porta cadastrada. Ainda não confirma, sozinho, que seja o NVR. |
+| `NVR CONFIRMADO NA PORTA DO MONITORAMENTO (9090)` | A porta 9090 respondeu com uma assinatura HTTP identificada como Dahua/Intelbras ou Hikvision. |
+| `NVR RESPONDE NA 80, MAS NÃO NA 9090` | O NVR foi identificado na porta 80, mas não na porta 9090 que o cliente de monitoramento usa para esse cadastro. |
+| `RTSP RESPONDE — STREAM NÃO VALIDADO` | O serviço RTSP respondeu ao `OPTIONS`. Não confirma autenticação RTSP, abertura de stream, transporte RTP nem chegada de quadros. |
+| `PORTAS POSSIVELMENTE INTERCEPTADAS` | O teste encontrou indício de que a rede pode estar respondendo por um IP reservado. É necessário confirmar por outro caminho. |
+| `SEM RESPOSTA — VERIFICAR ROTA/VPN/FIREWALL` | Não houve confirmação por ICMP/TCP. Não é prova de que o NVR esteja desligado. |
 
-**Importante:** ping bloqueado (ICMP) não significa NVR offline. `SEM RESPOSTA` significa que o computador não obteve confirmação; verifique rota, interface FortiClient, firewall e retorno da rede remota.
-
-## Portas de NVR
-
-A porta **9090** pode ser um redirecionamento configurado para DDNS. Pela VPN, o NVR pode responder em uma porta nativa diferente. O diagnóstico verifica:
+## Portas verificadas
 
 | Porta | Uso comum |
-|------:|-----------|
-| 80 / 443 | Interface web |
-| 554 | RTSP |
+|---:|---|
+| 80 / 443 | Interface web / HTTP e HTTPS |
+| 554 | Serviço RTSP |
 | 8000 | Hikvision SDK |
 | 8080 | HTTP alternativo |
-| 9090 | Porta redirecionada / cadastrada |
+| 9090 | Porta cadastrada no cliente de monitoramento / possível redirecionamento |
 | 34567 | XMEye / Xiongmai |
-| 37777 | Intelbras / Dahua |
+| 37777 | Intelbras / Dahua SDK |
 
-- **ABERTA:** conexão TCP aceita.
-- **RECUSADA:** o destino respondeu, mas recusou aquela porta.
-- **SEM RESPOSTA:** não houve confirmação dentro do timeout; pode ser rota, VPN, firewall ou equipamento.
+As portas são referências comuns e podem ser alteradas na configuração do equipamento. Não altere a porta de cadastro apenas porque uma porta diferente aceitou TCP; primeiro confirme a identidade do serviço e a configuração esperada pelo sistema de monitoramento.
 
-Uma porta aberta comprova conectividade TCP, não autenticação nem funcionamento do vídeo/stream.
+## Escopo e limitações importantes
 
-## Cadastrar e editar unidades
+- Os testes são executados **a partir do computador onde o Monitor NOC está aberto**. O campo `ROTA/ORIGEM` mostra a interface/IP de origem escolhido pelo Windows.
+- A aplicação ainda **não executa testes dentro do servidor central de monitoramento** e não consulta uma API da plataforma. Portanto, um resultado positivo local não prova que o servidor central consiga alcançar o NVR ou receber o stream.
+- O teste RTSP atual envia `OPTIONS` e verifica a resposta do serviço. Ele ainda não executa `DESCRIBE/SETUP/PLAY` nem confirma pacotes RTP ou quadros de vídeo.
+- Para uma validação ponta a ponta, será necessário implementar um teste de stream com canal e caminho RTSP confirmados, além de um teste a partir do servidor central ou de um agente autorizado nesse servidor.
+- A porta 9090 é tratada como porta do NVR cadastrada no cliente de monitoramento; não é a porta de acesso ao servidor central.
 
-Clique em **Adicionar unidade**, preencha sigla, nome, IP/hostname e porta. O programa gera um código PowerShell individual, que pode ser editado e salvo.
+## Cadastro e scripts personalizados
 
-Para editar, selecione uma unidade e clique em **Editar código** (ou dê duplo clique). **Gerar código padrão** recria o modelo com os dados preenchidos.
+Clique em **Adicionar unidade** para cadastrar sigla, nome, IP/hostname e porta. O programa gera um código PowerShell individual que pode ser editado e salvo.
 
 Scripts personalizados são executados localmente com as permissões da conta Windows. Revise o conteúdo antes de executar e não inclua senhas ou tokens no script. A aplicação pede confirmação antes de executar códigos personalizados.
 
 ## Desenvolvimento e testes
 
 - Código-fonte da interface: `src/connectivity_gui.py`.
-- Testes automáticos: `python -m unittest discover -s tests -v`.
+- Testes automatizados: `python -m unittest discover -s tests -v`.
 - Gerar pacote manualmente: `python build_release.py`.
-- O `Iniciar.bat` também gera o pacote automaticamente a cada inicialização, antes de extraí-lo para `_runtime`.
-- `main.py`, `core.py` e `discovery.py` na raiz são os arquivos da interface 0.6/consulta DDNS e não são iniciados pela versão 0.8.1.
-- `releases/MonitorNOC_0.7_app.zip` permanece como versão anterior.
+- O `Iniciar.bat` também gera o pacote automaticamente antes de extrair para `_runtime`.
+- `main.py`, `core.py` e `discovery.py` na raiz são arquivos legados da interface 0.6; não são iniciados pelo `Iniciar.bat` da v0.9.1.
 
 ## Dados locais
 

@@ -1,4 +1,9 @@
 import csv
+import hashlib
+import http.client
+import ssl
+import urllib.error
+import urllib.request
 import ipaddress
 from contextlib import contextmanager
 import json
@@ -11,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import tkinter as tk
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -18,8 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "0.8.1"
-APP_NAME = f"Monitor NOC {APP_VERSION} | Teste Ping + TCP"
+APP_VERSION = "0.9.1"
+APP_NAME = f"Monitor NOC {APP_VERSION} | Ping + TCP + Verificação de NVR"
 
 # Tempos de espera maiores para links via VPN (4G/satélite podem passar de 1 s).
 PING_TIMEOUT_MS = 2000
@@ -38,6 +44,15 @@ COMMON_NVR_PORTS = (
     (37777, "Intelbras/Dahua"),
 )
 DIAG_TCP_TIMEOUT_S = 3.0
+
+# Porta do NVR cadastrada no cliente de monitoramento (não é a porta do servidor central).
+VMS_PORT = 9090
+HTTP_PROBE_TIMEOUT_S = 5.0
+RTSP_PORT = 554
+# Endereço reservado para documentação (RFC 5737, TEST-NET-3): nunca existe na rede.
+# Se uma conexão TCP com ele "abrir", algo no caminho (proxy/firewall) está
+# atendendo no lugar do destino e o teste de porta aberta não é confiável.
+INTERCEPTION_TEST_HOST = "203.0.113.1"
 MAX_TEST_WORKERS = 4
 
 BASE = Path(__file__).resolve().parent
@@ -72,6 +87,16 @@ def db():
         raw_output TEXT NOT NULL DEFAULT '',
         route_source TEXT NOT NULL DEFAULT '',
         situation TEXT NOT NULL DEFAULT ''
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS nvr_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tested_at TEXT NOT NULL,
+        sigla TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        video TEXT NOT NULL DEFAULT '',
+        login TEXT NOT NULL DEFAULT '',
+        details TEXT NOT NULL DEFAULT ''
     )""")
     # Migração automática das bases criadas nas versões anteriores.
     history_columns = {row[1] for row in conn.execute("PRAGMA table_info(connectivity_history)")}
@@ -335,6 +360,328 @@ def diagnose_ports(host, ports=COMMON_NVR_PORTS):
     return results
 
 
+# ---------------------------------------------------------------------------
+# Verificação de NVR: confirma QUEM responde, e não apenas se a porta abre.
+# Nenhuma credencial é usada, a menos que o operador informe na hora (opcional).
+# ---------------------------------------------------------------------------
+
+_TITLE_RE = re.compile(rb"<title[^>]*>(.*?)</title>", re.I | re.S)
+_REALM_RE = re.compile(r'realm="([^"]*)"', re.I)
+
+PROXY_MARKERS = ("squid", "fortigate", "fortiguard", "fortinet", "sophos", "pfsense", "zscaler", "bluecoat",
+                 "proxy", "web filter", "webfilter", "blocked", "bloquead", "access denied", "acesso negado",
+                 "captive", "untangle", "checkpoint", "palo alto", "watchguard", "barracuda")
+ROUTER_MARKERS = ("mikrotik", "routeros", "tp-link", "tplink", "ubiquiti", "edgeos", "openwrt", "huawei", "zte",
+                  "intelbras wi", "draytek", "cisco")
+DAHUA_MARKERS = ("dahua", "dhi-", "intelbras", "dh_web", "webs dh", "/rpc2", "rpc2_login")
+HIKVISION_MARKERS = ("hikvision", "app-webs", "dnvrs-webs", "hikvision-webs", "/doc/page/login.asp")
+
+
+def http_probe(host, port, path="/", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
+    """Faz um GET sem credenciais e devolve o que o servidor contou sobre si."""
+    tls = (port == 443) if tls is None else tls
+    info = {"port": port, "path": path, "status": None, "server": "", "realm": "", "auth": "",
+            "location": "", "title": "", "body": "", "headers": "", "error": ""}
+    try:
+        if tls:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE  # NVRs usam certificado próprio; só identificamos o equipamento.
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request("GET", path, headers={"User-Agent": "MonitorNOC", "Accept": "*/*", "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read(8192)
+        conn.close()
+        info["status"] = resp.status
+        info["server"] = resp.getheader("Server", "") or ""
+        auth = resp.getheader("WWW-Authenticate", "") or ""
+        info["auth"] = auth.split(" ", 1)[0] if auth else ""
+        m = _REALM_RE.search(auth)
+        info["realm"] = m.group(1) if m else ""
+        info["location"] = resp.getheader("Location", "") or ""
+        t = _TITLE_RE.search(body)
+        info["title"] = re.sub(r"\s+", " ", t.group(1).decode("utf-8", "replace")).strip()[:80] if t else ""
+        info["body"] = body.decode("utf-8", "replace")
+        info["headers"] = "\n".join(f"{k}: {v}" for k, v in resp.getheaders())
+    except (socket.timeout, TimeoutError):
+        info["error"] = "CONECTOU, MAS NÃO RESPONDEU HTTP"
+    except ConnectionRefusedError:
+        info["error"] = "RECUSADA"
+    except ConnectionResetError:
+        info["error"] = "CONEXÃO RESETADA"
+    except ssl.SSLError as exc:
+        info["error"] = f"FALHA TLS ({exc.reason or exc})"
+    except http.client.HTTPException as exc:
+        info["error"] = f"RESPOSTA NÃO-HTTP ({type(exc).__name__})"
+    except OSError as exc:
+        info["error"] = f"ERRO DE REDE ({getattr(exc, 'winerror', None) or exc.errno or type(exc).__name__})"
+    return info
+
+
+def identify_http(probes):
+    """Classifica um conjunto de respostas HTTP da mesma porta.
+
+    Retorna (tipo, detalhe). Tipos: NVR_DAHUA, NVR_HIKVISION, PROXY, ROTEADOR,
+    HTTP_DESCONHECIDO, SEM_HTTP.
+    """
+    answered = [p for p in probes if p["status"] is not None]
+    if not answered:
+        errors = sorted({p["error"] for p in probes if p["error"]})
+        return "SEM_HTTP", ", ".join(errors) or "sem resposta"
+    text = " ".join(f"{p['server']} {p['realm']} {p['location']} {p['title']} {p['headers']} {p['body'][:4000]}"
+                    for p in answered).lower()
+    realms = [p["realm"] for p in answered if p["realm"]]
+    servers = sorted({p["server"] for p in answered if p["server"]})
+    detail_bits = []
+    if servers:
+        detail_bits.append("servidor: " + ", ".join(servers))
+    if realms:
+        detail_bits.append("realm: " + realms[0])
+    titles = [p["title"] for p in answered if p["title"]]
+    if titles:
+        detail_bits.append("título: " + titles[0])
+    detail = " | ".join(detail_bits) or f"HTTP {answered[0]['status']}"
+    if any(p["status"] == 407 for p in answered) or "x-squid" in text or ("via:" in text and "proxy" in text):
+        return "PROXY", detail
+    # Dahua/Intelbras respondem a /cgi-bin/ sem login com Digest realm="Login to <serial>".
+    if any(r.lower().startswith("login to") for r in realms) or any(m in text for m in DAHUA_MARKERS):
+        return "NVR_DAHUA", detail
+    if any(m in text for m in HIKVISION_MARKERS) or any(r.upper().startswith(("DS-", "IP CAMERA")) for r in realms):
+        return "NVR_HIKVISION", detail
+    if any(m in text for m in PROXY_MARKERS):
+        return "PROXY", detail
+    if any(m in text for m in ROUTER_MARKERS):
+        return "ROTEADOR", detail
+    return "HTTP_DESCONHECIDO", detail
+
+
+NVR_PROBE_PATHS = ("/", "/cgi-bin/magicBox.cgi?action=getDeviceType", "/ISAPI/System/deviceInfo")
+
+
+def probe_http_port(host, port, tls=None):
+    probes = []
+    for path in NVR_PROBE_PATHS:
+        probes.append(http_probe(host, port, path, tls=tls))
+        # Se a porta não fala HTTP, não adianta esperar o timeout de novo em cada caminho.
+        if probes[-1]["status"] is None and probes[-1]["error"] != "RECUSADA":
+            break
+    kind, detail = identify_http(probes)
+    return kind, detail, probes
+
+
+def rtsp_probe(host, port=RTSP_PORT, timeout=HTTP_PROBE_TIMEOUT_S):
+    """Envia RTSP OPTIONS (sem login). Qualquer resposta 'RTSP/1.0' prova que o serviço de vídeo responde."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(f"OPTIONS rtsp://{host}:{port}/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: MonitorNOC\r\n\r\n".encode())
+            data = sock.recv(2048).decode("latin-1", "replace")
+    except ConnectionRefusedError:
+        return "RECUSADA", ""
+    except (socket.timeout, TimeoutError):
+        return "SEM RESPOSTA", ""
+    except OSError as exc:
+        return f"ERRO ({getattr(exc, 'winerror', None) or exc.errno or type(exc).__name__})", ""
+    first = data.splitlines()[0] if data else ""
+    if first.startswith("RTSP/"):
+        server = next((l.split(":", 1)[1].strip() for l in data.splitlines() if l.lower().startswith("server:")), "")
+        return "RESPONDE", f"{first.strip()}" + (f" | {server}" if server else "")
+    return "SEM PROTOCOLO RTSP", first[:60]
+
+
+_interception_cache = {}
+_interception_lock = threading.Lock()
+INTERCEPTION_CACHE_S = 300
+
+
+def interception_check(ports=None):
+    """Procura indícios de interceptação usando um IP reservado para documentação.
+
+    Uma porta que também abre nesse destino é apenas uma suspeita de proxy/NAT/
+    interceptação no caminho; não é prova isolada. O resultado é armazenado por 5 min.
+    """
+    ports = tuple(sorted({p for p, _l in COMMON_NVR_PORTS} | {VMS_PORT, RTSP_PORT})) if ports is None else tuple(ports)
+    with _interception_lock:
+        cached = _interception_cache.get(ports)
+        if cached and time.monotonic() - cached[0] < INTERCEPTION_CACHE_S:
+            return set(cached[1])
+    with ThreadPoolExecutor(max_workers=max(1, len(ports))) as pool:
+        res = dict(zip(ports, pool.map(lambda p: tcp_port_open(INTERCEPTION_TEST_HOST, p, timeout=2.0), ports)))
+    result = {p for p, st in res.items() if st == "ABERTA"}
+    with _interception_lock:
+        _interception_cache[ports] = (time.monotonic(), set(result))
+    return result
+
+
+def _digest_header(user, password, method, uri, challenge):
+    params = dict(re.findall(r'(\w+)="?([^",]*)"?', challenge))
+    realm, nonce, qop = params.get("realm", ""), params.get("nonce", ""), params.get("qop", "")
+    algo = params.get("algorithm", "MD5").upper()
+    h = hashlib.sha256 if algo.startswith("SHA-256") else hashlib.md5
+    ha1 = h(f"{user}:{realm}:{password}".encode()).hexdigest()
+    ha2 = h(f"{method}:{uri}".encode()).hexdigest()
+    cnonce = os.urandom(8).hex()
+    if "auth" in qop.split(","):
+        response = h(f"{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}".encode()).hexdigest()
+        extra = f', qop=auth, nc=00000001, cnonce="{cnonce}"'
+    else:
+        response = h(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+        extra = ""
+    opaque = f', opaque="{params["opaque"]}"' if "opaque" in params else ""
+    return (f'Digest username="{user}", realm="{realm}", nonce="{nonce}", uri="{uri}", '
+            f'algorithm={params.get("algorithm", "MD5")}, response="{response}"{opaque}{extra}')
+
+
+def nvr_login_check(host, port, user, password, brand="NVR_DAHUA", tls=None, timeout=HTTP_PROBE_TIMEOUT_S):
+    """Faz login Digest e lê o tipo do equipamento. Nunca envia Basic nem grava a senha."""
+    tls = (port == 443) if tls is None else tls
+    uri = "/ISAPI/System/deviceInfo" if brand == "NVR_HIKVISION" else "/cgi-bin/magicBox.cgi?action=getDeviceType"
+
+    def request(auth_header=None):
+        if tls:
+            # Ao enviar credenciais, valida o certificado TLS; não aceita certificado próprio inválido.
+            ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        headers = {"User-Agent": "MonitorNOC", "Connection": "close"}
+        if auth_header:
+            headers["Authorization"] = auth_header
+        conn.request("GET", uri, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read(4096).decode("utf-8", "replace")
+        challenge = resp.getheader("WWW-Authenticate", "") or ""
+        conn.close()
+        return resp.status, body, challenge
+
+    try:
+        status, body, challenge = request()
+        if status == 401 and challenge.lower().startswith("digest"):
+            status, body, _ = request(_digest_header(user, password, "GET", uri, challenge))
+        elif status == 401:
+            # Basic sobre HTTP expõe a senha em Base64 (não é criptografia). Não enviamos.
+            return "MÉTODO BASIC NÃO ENVIADO POR SEGURANÇA", "O NVR não ofereceu Digest; não enviamos usuário/senha em Basic."
+    except (socket.timeout, TimeoutError):
+        return "SEM RESPOSTA", ""
+    except OSError as exc:
+        return f"ERRO ({getattr(exc, 'winerror', None) or exc.errno or type(exc).__name__})", ""
+    except http.client.HTTPException as exc:
+        return f"RESPOSTA INVÁLIDA ({type(exc).__name__})", ""
+    if status == 200:
+        model = re.search(r"(?:type|deviceType|model)\s*[=>]\s*([^\r\n<]+)", body, re.I)
+        return "LOGIN OK", (model.group(1).strip() if model else body.strip()[:60])
+    if status == 401:
+        return "USUÁRIO/SENHA RECUSADOS", ""
+    if status == 403:
+        return "ACESSO NEGADO (403)", ""
+    return f"HTTP {status}", body.strip()[:60]
+
+
+BRAND_LABEL = {"NVR_DAHUA": "NVR Dahua/Intelbras", "NVR_HIKVISION": "NVR Hikvision"}
+
+
+def verify_nvr(host, unit_port, vms_port=VMS_PORT, credentials=None):
+    """Verificação completa de um NVR. Retorna dict com 'verdict', 'video', 'login' e 'lines'."""
+    http_ports = []
+    for p in (vms_port, unit_port, 80, 443):
+        if p and p not in http_ports and p != RTSP_PORT:
+            http_ports.append(p)
+    tcp_ports = http_ports + [p for p in (37777, 8000) if p not in http_ports]
+    intercepted = interception_check()
+    with ThreadPoolExecutor(max_workers=len(tcp_ports) + 1) as pool:
+        tcp_future = {p: pool.submit(tcp_port_open, host, p) for p in tcp_ports}
+        rtsp_future = pool.submit(rtsp_probe, host)
+        tcp = {p: f.result() for p, f in tcp_future.items()}
+        rtsp_status, rtsp_detail = rtsp_future.result()
+        open_http = [p for p in http_ports if tcp[p] == "ABERTA"]
+        http_future = {p: pool.submit(probe_http_port, host, p) for p in open_http}
+        http = {p: f.result()[:2] for p, f in http_future.items()}
+
+    kinds = {p: http[p][0] for p in http}
+    lines = [f"  ROTA/ORIGEM: {route_source_ip(host)}"]
+    if intercepted:
+        lines.append(f"  ATENÇÃO: a rede deste computador ATENDE as portas {', '.join(map(str, sorted(intercepted)))} "
+                     f"até para um IP inexistente ({INTERCEPTION_TEST_HOST}). 'Porta aberta' nelas NÃO prova que o NVR respondeu.")
+    nvr_ports = {}
+    for p in tcp_ports:
+        status = tcp[p]
+        tag = "monitoramento" if p == vms_port else ("cadastrada" if p == unit_port else "")
+        label = f"{p:>5}{' (' + tag + ')' if tag else ''}"
+        if p in http:
+            kind, detail = http[p]
+            if kind in BRAND_LABEL:
+                nvr_ports[p] = kind
+                lines.append(f"  {label:<22} ABERTA — {BRAND_LABEL[kind]} CONFIRMADO ({detail})")
+            elif kind == "PROXY":
+                lines.append(f"  {label:<22} ABERTA — QUEM RESPONDE É UM PROXY/FIREWALL, NÃO O NVR ({detail})")
+            elif kind == "ROTEADOR":
+                lines.append(f"  {label:<22} ABERTA — QUEM RESPONDE É UM ROTEADOR, NÃO O NVR ({detail})")
+            elif kind == "SEM_HTTP":
+                lines.append(f"  {label:<22} ABERTA, MAS SEM RESPOSTA DE NVR ({detail})")
+            else:
+                lines.append(f"  {label:<22} ABERTA — HTTP NÃO IDENTIFICADO ({detail})")
+        else:
+            lines.append(f"  {label:<22} {status}")
+    rtsp_label = f"{RTSP_PORT:>5} (serviço RTSP)"
+    lines.append(f"  {rtsp_label:<22} {rtsp_status}{' — ' + rtsp_detail if rtsp_detail else ''}")
+    if rtsp_status == "RESPONDE":
+        lines.append("  NOTA: RTSP OPTIONS confirma apenas que o serviço respondeu; não valida stream, autenticação RTSP nem quadros de vídeo.")
+
+    vms_ok = vms_port in nvr_ports
+    if vms_ok:
+        verdict = f"NVR CONFIRMADO NA PORTA DO MONITORAMENTO ({vms_port})"
+    elif nvr_ports:
+        others = ", ".join(map(str, nvr_ports))
+        verdict = f"NVR RESPONDE NA {others}, MAS NÃO NA {vms_port} (PORTA DO MONITORAMENTO)"
+    elif (open_ports := {p for p, st in tcp.items() if st == "ABERTA"}) and open_ports <= intercepted:
+        verdict = "PORTAS POSSIVELMENTE INTERCEPTADAS — NVR NÃO CONFIRMADO"
+    elif any(k in ("PROXY", "ROTEADOR") for k in kinds.values()):
+        verdict = "QUEM RESPONDE É UM PROXY/FIREWALL/ROTEADOR, NÃO O NVR"
+    elif open_ports and all(kinds.get(p) == "SEM_HTTP" for p in open_ports if p in kinds):
+        verdict = "PORTA ABRE, MAS NADA RESPONDE (PROVÁVEL INTERCEPTAÇÃO)"
+    elif open_ports:
+        verdict = "PORTA ABERTA, MAS O NVR NÃO FOI IDENTIFICADO"
+    elif any(st == "RECUSADA" for st in tcp.values()) or rtsp_status == "RESPONDE":
+        verdict = "IP ALCANÇÁVEL, NVR NÃO IDENTIFICADO"
+    else:
+        verdict = "SEM COMUNICAÇÃO COM O NVR"
+    video = "RTSP RESPONDE — STREAM NÃO VALIDADO" if rtsp_status == "RESPONDE" else f"RTSP {rtsp_status}"
+
+    login = ""
+    if credentials and credentials[0]:
+        target = vms_port if vms_ok else (next(iter(nvr_ports)) if nvr_ports else None)
+        if target:
+            login, login_detail = nvr_login_check(host, target, credentials[0], credentials[1], nvr_ports[target])
+            lines.append(f"  LOGIN NA PORTA {target}: {login}{' — ' + login_detail if login_detail else ''}")
+        else:
+            login = "LOGIN NÃO TESTADO (NVR NÃO IDENTIFICADO)"
+            lines.append("  LOGIN: não testado, nenhum NVR foi identificado.")
+
+    if vms_ok and rtsp_status == "RESPONDE":
+        hint = ("OK: o NVR respondeu na porta cadastrada e o serviço RTSP aceitou OPTIONS. "
+                "Isso NÃO confirma que um stream de vídeo foi aberto nem que chegaram quadros. "
+                "Para validar imagem, ainda é necessário testar DESCRIBE/SETUP/PLAY no caminho RTSP e no canal correto.")
+    elif vms_ok:
+        hint = (f"O NVR responde na {vms_port}, mas o vídeo (RTSP {RTSP_PORT}) não. Libere a porta {RTSP_PORT} (e a 37777 para Dahua/Intelbras) "
+                "no firewall/VPN, ou confirme no sistema de monitoramento qual porta de vídeo ele usa.")
+    elif nvr_ports:
+        hint = (f"O equipamento está lá, mas a porta {vms_port} usada pelo monitoramento não chega até ele. Peça para a equipe de rede liberar "
+                f"a {vms_port} (e a {RTSP_PORT}) no túnel VPN/firewall, ou altere a porta no sistema de monitoramento para "
+                f"{', '.join(map(str, nvr_ports))}.")
+    elif verdict.startswith(("PORTAS POSSIVELMENTE INTERCEPTADAS", "QUEM RESPONDE", "PORTA ABRE, MAS NADA")):
+        hint = ("O teste de referência sugere possível proxy/NAT/interceptação no caminho; isso não é prova definitiva. "
+                "Confirme a rota até a unidade e compare o resultado a partir de outra máquina/rede antes de alterar a porta.")
+    elif verdict.startswith("SEM COMUNICAÇÃO"):
+        hint = "Nada respondeu. Verifique VPN conectada, rota para a faixa da unidade (route print) e energia/link da unidade."
+    else:
+        hint = "Algo responde nesse IP, mas não foi possível confirmar que é o NVR. Confira o IP cadastrado e a marca do equipamento."
+    lines.append(f"  CONCLUSÃO: {verdict} | {video}")
+    lines.append(f"  O QUE FAZER: {hint}")
+    return {"verdict": verdict, "video": video, "login": login, "lines": lines, "nvr_ports": nvr_ports, "intercepted": intercepted}
+
+
 def import_units_to_db(units):
     """Importa a lista sem sobrescrever unidades que não possuem sigla."""
     now = datetime.now().isoformat(timespec="seconds")
@@ -521,7 +868,7 @@ class App(tk.Tk):
         header = tk.Frame(self, bg="#14263d", padx=18, pady=14)
         header.pack(fill="x")
         tk.Label(header, text="MONITOR NOC", font=("Segoe UI", 20, "bold"), fg="white", bg="#14263d").pack(anchor="w")
-        tk.Label(header, text=f"v{APP_VERSION} — Teste seletivo de conectividade — Ping + TCP (porta por unidade)", fg="#b9d0e9", bg="#14263d").pack(anchor="w")
+        tk.Label(header, text=f"v{APP_VERSION} — Conectividade (Ping + TCP), identificação do NVR e teste do serviço RTSP", fg="#b9d0e9", bg="#14263d").pack(anchor="w")
 
         self.buttons = []
         toolbar_rows = [
@@ -535,6 +882,7 @@ class App(tk.Tk):
             ]),
             ("Testes", [
                 ("Testar selecionadas", self.test_selected),
+                ("Verificar NVR", self.verify_selected),
                 ("Diagnosticar portas", self.diagnose_selected),
                 ("Exportar CSV", self.export_csv),
             ]),
@@ -562,10 +910,10 @@ class App(tk.Tk):
         pane.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         top = ttk.Frame(pane)
         pane.add(top, weight=3)
-        columns = ("sigla", "name", "ip", "port", "ping", "replies", "tcp", "situation")
+        columns = ("sigla", "name", "ip", "port", "ping", "replies", "tcp", "situation", "nvr")
         self.tree = ttk.Treeview(top, columns=columns, show="headings", selectmode="extended")
         headings = (("sigla", "Sigla", 75), ("name", "Unidade", 240), ("ip", "IP do NVR", 145),
-                    ("port", "Porta", 60), ("ping", "ICMP", 105), ("replies", "Respostas", 80), ("tcp", "TCP", 165), ("situation", "Situação", 245))
+                    ("port", "Porta", 60), ("ping", "ICMP", 105), ("replies", "Respostas", 80), ("tcp", "TCP", 150), ("situation", "Situação", 230), ("nvr", "Verificação do NVR", 330))
         for key, title, width in headings:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, minwidth=55, anchor="w")
@@ -610,7 +958,10 @@ class App(tk.Tk):
                 (SELECT ping FROM connectivity_history h WHERE h.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_ping,
                 (SELECT replies FROM connectivity_history h WHERE h.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_replies,
                 (SELECT port_status FROM connectivity_history h WHERE h.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_tcp,
-                (SELECT situation FROM connectivity_history h WHERE h.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_situation
+                (SELECT situation FROM connectivity_history h WHERE h.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_situation,
+                (SELECT verdict || CASE WHEN video <> '' THEN ' | ' || video ELSE '' END
+                    || CASE WHEN login <> '' THEN ' | ' || login ELSE '' END
+                    FROM nvr_checks n WHERE n.sigla=u.sigla ORDER BY id DESC LIMIT 1) AS last_nvr
                 FROM connectivity_units u ORDER BY u.name COLLATE NOCASE""").fetchall()
         shown = 0
         for row in rows:
@@ -618,7 +969,7 @@ class App(tk.Tk):
             if q and q not in searchable:
                 continue
             situation = row["last_situation"] or (classify_connectivity(row["last_ping"], row["last_tcp"]) if row["last_ping"] else "Não testada")
-            self.tree.insert("", "end", iid=row["sigla"], values=(row["sigla"], row["name"], row["ip"] or "-", row["port"], row["last_ping"] or "Não testada", row["last_replies"] or "-", row["last_tcp"] or "-", situation))
+            self.tree.insert("", "end", iid=row["sigla"], values=(row["sigla"], row["name"], row["ip"] or "-", row["port"], row["last_ping"] or "Não testada", row["last_replies"] or "-", row["last_tcp"] or "-", situation, row["last_nvr"] or "Não verificado"))
             shown += 1
         for item in selected:
             if self.tree.exists(item):
@@ -641,13 +992,12 @@ class App(tk.Tk):
         for line in text.splitlines():
             if line.startswith("====="):
                 tag = "head"
-            elif any(v in line.upper() for v in ("OFFLINE", "INACESSIVEL", "ERRO", "FALHA", "SEM ROTA", "SEM RESOLUCAO")):
+            elif any(v in line.upper() for v in ("OFFLINE", "INACESSIVEL", "ERRO", "FALHA", "SEM COMUNICAÇÃO", "NÃO NA", "NÃO O NVR", "RECUSADOS", "NÃO PROVA", "SEM ROTA", "SEM RESOLUCAO")):
                 tag = "bad"
             elif any(v in line.upper() for v in ("INSTAVEL", "SEM IP", "SEM RESPOSTA", "NAO TESTADA", "TIMEOUT", "RECUSADA", "SUGESTAO", "INDICIO", "ATENÇÃO")):
                 tag = "warn"
             elif any(v in line.upper() for v in ("ONLINE", "ACESSIVEL", "ABERTA", "OK:")):
-                tag = "ok"
-            else:
+                tag = "ok"            else:
                 tag = ""
             self.output.insert("end", line + "\n", tag)
         self.output.see("end")
@@ -740,6 +1090,9 @@ class App(tk.Tk):
                 }
                 result["Status_TCP"] = result["Porta_9090"]
                 result["Situacao"] = classify_connectivity(result["Ping"], result["Status_TCP"], route)
+                if result["Situacao"].startswith("ONLINE") and row["port"] in interception_check():
+                    # A rede deste computador atende essa porta até para IP inexistente.
+                    result["Situacao"] = "NÃO CONFIRMADO — SUSPEITA DE INTERCEPTAÇÃO (USE VERIFICAR NVR)"
                 return row, result, None
             except Exception as exc:
                 error = str(exc)
@@ -796,41 +1149,117 @@ class App(tk.Tk):
         self.append("", True)
         ports_txt = ", ".join(f"{p} ({label})" for p, label in COMMON_NVR_PORTS)
         self.append(f"Diagnóstico de portas comuns de NVR: {ports_txt}\n"
-                    "ABERTA = o equipamento aceita conexão nessa porta | RECUSADA = o IP respondeu, mas a porta está fechada | "
-                    "SEM RESPOSTA = nada respondeu (rota/VPN/firewall)\n")
-        self.status.set(f"Diagnosticando portas de {len(rows)} unidade(s)...")
+                    "ABERTA = o destino aceitou TCP (ainda não confirma que seja o NVR) | RECUSADA = o destino respondeu, mas a porta está fechada | "
+                    "SEM RESPOSTA = não houve confirmação (rota/VPN/firewall)\n")
+        self.status.set(f"Diagnosticando {len(rows)} unidade(s), com até {min(MAX_TEST_WORKERS, len(rows))} em paralelo...")
 
-        def worker():
-            for index, row in enumerate(rows, 1):
-                try:
-                    results = diagnose_ports(row["ip"])
-                except Exception as exc:
-                    self.events.put(("line", f"===== {row['sigla']} — {row['name']} =====\nERRO NO DIAGNÓSTICO: {type(exc).__name__}: {exc}"))
-                    self.events.put(("progress", index))
-                    continue
-                try:
-                    route = route_source_ip(row["ip"])
-                except Exception as exc:
-                    route = f"ROTA NÃO IDENTIFICADA ({type(exc).__name__})"
+        def diagnose_one(row):
+            try:
+                results = diagnose_ports(row["ip"])
+                route = route_source_ip(row["ip"])
+                intercepted = interception_check()
                 lines = [f"===== {row['sigla']} — {row['name']} | {row['ip']} (porta cadastrada: {row['port']}) =====",
                          f"  ROTA/ORIGEM: {route}"]
                 for port, label, status in results:
-                    lines.append(f"  {port:>5} {label:<18} {status}")
-                open_ports = [port for port, _label, status in results if status == "ABERTA"]
+                    flag = " (SUSPEITA DE INTERCEPTAÇÃO — NÃO CONFIRMA O NVR)" if status == "ABERTA" and port in intercepted else ""
+                    lines.append(f"  {port:>5} {label:<18} {status}{flag}")
+                suspected_ports = [port for port, _label, status in results if status == "ABERTA" and port in intercepted]
+                open_ports = [port for port, _label, status in results if status == "ABERTA" and port not in intercepted]
                 answered = any(status in ("ABERTA", "RECUSADA") for _p, _l, status in results)
                 if open_ports and row["port"] not in open_ports:
-                    lines.append(f"  SUGESTAO: a porta cadastrada ({row['port']}) não respondeu, mas {', '.join(map(str, open_ports))} sim. "
-                                 "Use 'Definir porta' para trocar.")
+                    lines.append(f"  SUGESTÃO: a porta cadastrada ({row['port']}) não respondeu, mas {', '.join(map(str, open_ports))} sim. "
+                                 "Use 'Definir porta' somente depois de confirmar qual serviço respondeu.")
                 elif open_ports:
-                    lines.append(f"  OK: a porta cadastrada ({row['port']}) está ACESSIVEL.")
+                    lines.append(f"  INDÍCIO: a porta cadastrada ({row['port']}) aceita TCP; use 'Verificar NVR' para confirmar a identidade do serviço.")
+                elif suspected_ports:
+                    lines.append(f"  ATENÇÃO: as portas {', '.join(map(str, suspected_ports))} também aceitaram conexão no IP de referência reservado. Há suspeita de interceptação; confirme por outro caminho antes de concluir.")
                 elif answered:
-                    lines.append("  INDICIO: o IP responde, mas nenhuma porta comum de NVR está aberta. Confirme a porta do equipamento.")
+                    lines.append("  INDÍCIO: o IP respondeu, mas nenhuma porta comum de NVR foi confirmada como serviço do NVR. Confirme a porta do equipamento.")
                 else:
-                    lines.append("  INDICIO: nenhuma resposta. Verifique se a VPN está conectada, se há rota para essa rede "
-                                 "(route print) e se a faixa de IP não conflita com a rede local.")
-                self.events.put(("line", "\n".join(lines)))
-                self.events.put(("progress", index))
-            self.events.put(("done_diag", len(rows)))
+                    lines.append("  INDÍCIO: nenhuma resposta. Verifique VPN, rota para a rede (route print) e conflito de faixa IP.")
+                return row, lines, None
+            except Exception as exc:
+                return row, [f"===== {row['sigla']} — {row['name']} =====", f"ERRO NO DIAGNÓSTICO: {type(exc).__name__}: {exc}"], exc
+
+        def worker():
+            try:
+                with ThreadPoolExecutor(max_workers=min(MAX_TEST_WORKERS, len(rows))) as pool:
+                    futures = [pool.submit(diagnose_one, row) for row in rows]
+                    for index, future in enumerate(as_completed(futures), 1):
+                        _row, lines, error = future.result()
+                        self.events.put(("line", "\n".join(lines)))
+                        self.events.put(("progress", index))
+            except Exception as exc:
+                self.events.put(("line", f"ERRO GERAL NO DIAGNÓSTICO: {type(exc).__name__}: {exc}"))
+            finally:
+                self.events.put(("done_diag", len(rows)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_credentials(self):
+        """Pergunta (opcionalmente) usuário e senha do NVR. Nada é gravado em disco."""
+        if not messagebox.askyesno(
+                "Verificar NVR",
+                "Testar também o LOGIN no NVR?\n\n"
+                "Sim: informe o usuário e a senha usados pelo sistema de monitoramento. Eles ficam só na memória "
+                "durante esta verificação e não são gravados.\n\n"
+                "Não: verifica apenas se o NVR e o vídeo respondem (sem login).", parent=self):
+            return None
+        user = simpledialog.askstring("Login do NVR", "Usuário:", parent=self)
+        if not user:
+            return None
+        password = simpledialog.askstring("Login do NVR", "Senha:", parent=self, show="*")
+        if password is None:
+            return None
+        return (user, password)
+
+    def verify_selected(self):
+        rows = [row for row in self._selected_rows() if row["ip"]]
+        if not rows:
+            messagebox.showinfo("Verificar NVR", "Selecione uma ou mais unidades com IP cadastrado.", parent=self)
+            return
+        credentials = self._ask_credentials()
+        self.set_busy(True, len(rows))
+        self.append("", True)
+        self.append(f"Verificação de NVR — identifica o equipamento pela resposta HTTP (sem login), testa se o serviço RTSP ({RTSP_PORT}) responde a OPTIONS "
+                    f"e verifica a porta do NVR cadastrada no cliente ({VMS_PORT}). OPTIONS não confirma a recepção de vídeo." + (" Login Digest: SIM." if credentials else " Login: não testado.") + "\n")
+        self.status.set(f"Verificando {len(rows)} NVR(s)...")
+
+        def check(row):
+            try:
+                return row, verify_nvr(row["ip"], row["port"], VMS_PORT, credentials), None
+            except Exception as exc:
+                return row, None, f"{type(exc).__name__}: {exc}"
+
+        def worker():
+            warned = False
+            try:
+                with ThreadPoolExecutor(max_workers=min(MAX_TEST_WORKERS, len(rows))) as pool:
+                    for index, future in enumerate(as_completed([pool.submit(check, r) for r in rows]), 1):
+                        row, result, error = future.result()
+                        head = f"===== {row['sigla']} — {row['name']} | {row['ip']} ====="
+                        if error:
+                            verdict, video, login, details = "ERRO NA VERIFICAÇÃO", "", "", error
+                            self.events.put(("line", f"{head}\nERRO NA VERIFICAÇÃO: {error}"))
+                        else:
+                            verdict, video, login = result["verdict"], result["video"], result["login"]
+                            lines = result["lines"]
+                            if warned:
+                                lines = [l for l in lines if not l.startswith("  ATENÇÃO: a rede deste computador")]
+                            warned = warned or bool(result["intercepted"])
+                            details = "\n".join(result["lines"])
+                            self.events.put(("line", head + "\n" + "\n".join(lines)))
+                        if not any(r.get("Sigla") == row["sigla"] for r in self.last_results):
+                            # Permite exportar o CSV mesmo quando só a verificação de NVR foi executada.
+                            self.last_results.append({"Sigla": row["sigla"], "Unidade": row["name"], "IP_NVR": row["ip"], "Porta": row["port"]})
+                        with db() as conn:
+                            conn.execute("INSERT INTO nvr_checks(tested_at,sigla,ip,verdict,video,login,details) VALUES(?,?,?,?,?,?,?)",
+                                         (datetime.now().isoformat(timespec="seconds"), row["sigla"], row["ip"], verdict, video, login, details))
+                        self.events.put(("progress", index))
+            except Exception as exc:
+                self.events.put(("line", f"ERRO GERAL NA VERIFICAÇÃO: {type(exc).__name__}: {exc}"))
+            finally:
+                self.events.put(("done_verify", len(rows)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -867,7 +1296,13 @@ class App(tk.Tk):
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile=f"Resultado_Teste_NVR_9090_{datetime.now():%Y%m%d_%H%M%S}.csv", filetypes=[("CSV", "*.csv")])
         if not path:
             return
-        fields = ["Sigla", "Unidade", "IP_NVR", "Porta", "Rota_Origem", "Ping", "Respostas", "Status_TCP", "Situacao"]
+        fields = ["Sigla", "Unidade", "IP_NVR", "Porta", "Rota_Origem", "Ping", "Respostas", "Status_TCP", "Situacao",
+                  "Verificacao_NVR", "Video_RTSP", "Login_NVR", "Verificado_em"]
+        with db() as conn:
+            for result in self.last_results:
+                last = conn.execute("SELECT * FROM nvr_checks WHERE sigla=? ORDER BY id DESC LIMIT 1", (result["Sigla"],)).fetchone()
+                if last:
+                    result.update(Verificacao_NVR=last["verdict"], Video_RTSP=last["video"], Login_NVR=last["login"], Verificado_em=last["tested_at"])
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=fields, delimiter=";", extrasaction="ignore")
             writer.writeheader()
@@ -889,6 +1324,10 @@ class App(tk.Tk):
                 self.set_busy(False)
                 self.refresh()
                 self.status.set(f"Execução concluída: {len(self.last_results)} unidade(s).")
+            elif kind == "done_verify":
+                self.set_busy(False)
+                self.refresh()
+                self.status.set(f"Verificação de NVR concluída: {value} unidade(s).")
             elif kind == "done_diag":
                 self.set_busy(False)
                 self.status.set(f"Diagnóstico concluído: {value} unidade(s).")

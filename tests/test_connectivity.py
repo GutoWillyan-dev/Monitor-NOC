@@ -3,12 +3,16 @@
 Execute a partir da raiz do repositório:
     python -m unittest discover -s tests
 """
+import hashlib
+import re
 import socket
 import sys
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -163,6 +167,138 @@ class PortDiagnosticTests(unittest.TestCase):
         finally:
             closed.close()
         self.assertEqual(results, [(port, "teste", "RECUSADA")])
+
+
+class FakeDahuaHandler(BaseHTTPRequestHandler):
+    USER, PASSWORD, REALM, NONCE = "operador", "senha-teste", "Login to 7J0ABC123", "n0nce"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/cgi-bin/"):
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Digest"):
+                p = dict(re.findall(r'(\w+)="?([^",]*)"?', auth))
+                ha1 = hashlib.md5(f"{self.USER}:{self.REALM}:{self.PASSWORD}".encode()).hexdigest()
+                ha2 = hashlib.md5(f"GET:{p['uri']}".encode()).hexdigest()
+                expected = hashlib.md5(f"{ha1}:{self.NONCE}:{p['nc']}:{p['cnonce']}:auth:{ha2}".encode()).hexdigest()
+                if p.get("username") == self.USER and p.get("response") == expected:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"type=DHI-NVR4432-4KS2\r\n")
+                    return
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", f'Digest realm="{self.REALM}", qop="auth", nonce="{self.NONCE}"')
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"<html><title>WEB SERVICE</title></html>")
+
+
+def _probe(status=None, server="", realm="", title="", body="", headers="", error=""):
+    return {"port": 80, "path": "/", "status": status, "server": server, "realm": realm, "auth": "",
+            "location": "", "title": title, "body": body, "headers": headers, "error": error}
+
+
+class NvrIdentificationTests(unittest.TestCase):
+    def test_dahua_pelo_realm(self):
+        kind, _ = g.identify_http([_probe(401, realm="Login to 7J0ABC123")])
+        self.assertEqual(kind, "NVR_DAHUA")
+
+    def test_hikvision_pelo_servidor(self):
+        kind, _ = g.identify_http([_probe(401, server="App-webs/", realm="DS-7608NI")])
+        self.assertEqual(kind, "NVR_HIKVISION")
+
+    def test_proxy_squid(self):
+        kind, _ = g.identify_http([_probe(403, server="squid/5.7", headers="X-Squid-Error: ERR_ACCESS_DENIED")])
+        self.assertEqual(kind, "PROXY")
+
+    def test_sem_http(self):
+        kind, _ = g.identify_http([_probe(error="CONECTOU, MAS NÃO RESPONDEU HTTP")])
+        self.assertEqual(kind, "SEM_HTTP")
+
+
+class NvrNetworkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeDahuaHandler)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_identifica_dahua_sem_login(self):
+        kind, detail, _ = g.probe_http_port("127.0.0.1", self.port)
+        self.assertEqual(kind, "NVR_DAHUA")
+        self.assertIn("Login to", detail)
+
+    def test_login_digest_ok_e_recusado(self):
+        status, model = g.nvr_login_check("127.0.0.1", self.port, "operador", "senha-teste")
+        self.assertEqual((status, model), ("LOGIN OK", "DHI-NVR4432-4KS2"))
+        status, _ = g.nvr_login_check("127.0.0.1", self.port, "operador", "errada")
+        self.assertEqual(status, "USUÁRIO/SENHA RECUSADOS")
+
+    def test_rtsp_responde(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+
+        def serve():
+            conn, _ = srv.accept()
+            conn.recv(1024)
+            conn.sendall(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nServer: Rtsp Server/3.0\r\n\r\n")
+            conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            status, detail = g.rtsp_probe("127.0.0.1", srv.getsockname()[1])
+        finally:
+            srv.close()
+        self.assertEqual(status, "RESPONDE")
+        self.assertIn("Rtsp Server", detail)
+
+
+class BasicOnlyHandler(BaseHTTPRequestHandler):
+    authorization_headers = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.authorization_headers.append(self.headers.get("Authorization"))
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="NVR"')
+        self.end_headers()
+
+
+class NvrSecurityAndVerdictTests(unittest.TestCase):
+    def test_nao_envia_basic_em_http(self):
+        BasicOnlyHandler.authorization_headers = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BasicOnlyHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            status, _ = g.nvr_login_check("127.0.0.1", server.server_address[1], "operador", "senha")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(status, "MÉTODO BASIC NÃO ENVIADO POR SEGURANÇA")
+        self.assertEqual(BasicOnlyHandler.authorization_headers, [None])
+
+    def test_rtsp_options_nao_e_rotulado_como_video_confirmado(self):
+        with patch.object(g, "tcp_port_open", side_effect=lambda _host, port, timeout=g.DIAG_TCP_TIMEOUT_S: "ABERTA" if port == 80 else "RECUSADA"), \
+             patch.object(g, "probe_http_port", return_value=("NVR_DAHUA", "realm: Login to 123")), \
+             patch.object(g, "rtsp_probe", return_value=("RESPONDE", "RTSP/1.0 200 OK")), \
+             patch.object(g, "interception_check", return_value=set()), \
+             patch.object(g, "route_source_ip", return_value="10.0.0.10"):
+            result = g.verify_nvr("10.0.0.20", 80)
+        self.assertEqual(result["video"], "RTSP RESPONDE — STREAM NÃO VALIDADO")
+        self.assertTrue(any("NÃO VALIDA STREAM" in line.upper() or "STREAM NÃO VALIDADO" in line.upper() for line in result["lines"]))
+
 
 
 if __name__ == "__main__":

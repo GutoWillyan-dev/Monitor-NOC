@@ -1,2 +1,3 @@
-# A interface usa somente a biblioteca padrão do Python 3.10+ (tkinter, sqlite3, socket).
-# Nenhum pacote externo é necessário.
+# Monitor NOC v0.9.1 (Iniciar.bat / src/connectivity_gui.py) usa apenas a biblioteca padrão.
+# A interface legada main.py/discovery.py, se executada manualmente, requer requests:
+requests>=2.31,<3
