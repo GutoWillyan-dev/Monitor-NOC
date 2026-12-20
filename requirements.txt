@@ -1,1 +1,2 @@
-requests>=2.32,<3
+# A interface usa somente a biblioteca padrão do Python 3.10+ (tkinter, sqlite3, socket).
+# Nenhum pacote externo é necessário.
